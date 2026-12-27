@@ -143,8 +143,27 @@ var errHTTP2 = errors.New("HTTP/2 over TLS required")
 
 // ValidateTarget checks whether the request can be prepared without dialing.
 func (opts RequestOptions) ValidateTarget(target string) error {
-	_, err := opts.template(target)
+	_, _, err := opts.prepare(target, http.ProxyFromEnvironment)
 	return err
+}
+
+// Resolve the initial route during preflight too. In particular, Go may
+// reject HTTP_PROXY for one side of a comparison in a CGI environment.
+func (opts RequestOptions) prepare(target string, proxy func(*http.Request) (*url.URL, error)) (*http.Request, *proxyAuth, error) {
+	req, err := opts.template(target)
+	if err != nil {
+		return nil, nil, err
+	}
+	first, err := proxy(req)
+	if err != nil {
+		return nil, nil, errors.New("cannot select proxy for target")
+	}
+	values := req.Header.Values("Proxy-Authorization")
+	req.Header.Del("Proxy-Authorization")
+	if len(values) == 0 || first == nil || first.User != nil || (first.Scheme != "http" && first.Scheme != "https") {
+		return req, nil, nil
+	}
+	return req, &proxyAuth{proxy: first, header: http.Header{"Proxy-Authorization": values}}, nil
 }
 
 // net/url accepts ports outside the TCP range and some bytes that net/http
@@ -268,7 +287,7 @@ func newClient(target string, opts RequestOptions, concurrency int, proxy func(*
 	if opts.Timeout == 0 {
 		opts.Timeout = 10 * time.Second
 	}
-	req, err := opts.template(target)
+	req, auth, err := opts.prepare(target, proxy)
 	if err != nil {
 		return nil, err
 	}
@@ -295,17 +314,9 @@ func newClient(target string, opts RequestOptions, concurrency int, proxy func(*
 			return nil
 		}
 	}
-	tr := &clientTransport{Transport: transport, strictH2: opts.Protocol == "h2"}
-	if values := req.Header.Values("Proxy-Authorization"); len(values) > 0 {
-		req.Header.Del("Proxy-Authorization")
-		first, err := proxy(req)
-		if err != nil {
-			return nil, errors.New("cannot select proxy for target")
-		}
-		if first != nil && first.User == nil && (first.Scheme == "http" || first.Scheme == "https") {
-			tr.proxyAuth = &proxyAuth{first, http.Header{"Proxy-Authorization": values}}
-			tr.GetProxyConnectHeader = tr.proxyAuth.connectHeader
-		}
+	tr := &clientTransport{Transport: transport, strictH2: opts.Protocol == "h2", proxyAuth: auth}
+	if auth != nil {
+		tr.GetProxyConnectHeader = auth.connectHeader
 	}
 	return &Client{
 		transport: tr,
@@ -350,6 +361,9 @@ func (c *Client) Do(ctx context.Context, sequence int, body io.Writer) Sample {
 		}
 		if c.opts.Protocol == "h2" && next.URL.Scheme != "https" {
 			return errHTTP2
+		}
+		if (next.URL.Scheme != "http" && next.URL.Scheme != "https") || !validAuthority(next.URL) || strings.Contains(next.URL.RawQuery, " ") {
+			return errors.New("invalid redirect location")
 		}
 		if via[len(via)-1].URL.Scheme == "https" && next.URL.Scheme == "http" {
 			return errors.New("refusing redirect from HTTPS to HTTP")
