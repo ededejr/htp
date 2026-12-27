@@ -295,7 +295,7 @@ func TestLoadSummaryWithAndWithoutObserver(t *testing.T) {
 			plan.OnSample = func(s Sample) { observed = append(observed, s) }
 		}
 		s, _, err := RunLoadTest(plan)
-		if err != nil || s.Successes != 1 || s.Reused != 1 || s.Bytes != 2 ||
+		if err != nil || s.Successes != 1 || s.Reused != 1 || s.Bytes != 2 || s.FastestUs <= 1 ||
 			s.HTTPErrors != 1 || s.Errors["body"] != 1 || s.Statuses["200"] != 2 {
 			t.Fatalf("observer %t: %+v, %v", observe, s, err)
 		}
