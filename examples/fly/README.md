@@ -109,10 +109,21 @@ regions’ results. There is no persistent result store. The compiled
 controller exits 2 when a report includes a failed attempt or region.
 `go run` reports that exit code in its diagnostic.
 
-On cancellation the controller requests forced deletion. If it loses the
-creation response or stops before launch, a stopped Machine can remain.
-Check `fly machine list -a "$HTP_FLY_APP"` after an interrupted run. Remove
-any leftover probe with `fly machine destroy MACHINE_ID --force -a "$HTP_FLY_APP"`.
+The controller keeps raw provider errors out of reports and suppresses
+HTTP library logs that can include response bytes. It still reports the
+failed operation, HTTP status when available and cleanup failures.
+
+The controller gives each probe a random `htp-` name and an independent
+`htp_probe` metadata value. It checks the name, metadata and ID before launch.
+If the reply is lost or ambiguous, the controller reports the failed create
+and looks up the metadata for cleanup only. It never repeats the create or
+starts a recovered Machine. It retries an empty list and requests forced
+deletion only when one valid ID matches both the name and the metadata.
+Cleanup has its own ten-second deadline, even on cancellation.
+
+If Fly cannot confirm ownership or deletion, or the controller was killed,
+check `fly machine list -a "$HTP_FLY_APP"`. Verify the probe name before
+running `fly machine destroy MACHINE_ID --force -a "$HTP_FLY_APP"`.
 
 `all` is a fixed list of six [Fly regions](https://docs.fly.io/reference/regions)
 (`sjc,iad,lhr,fra,sin,nrt`). Use `--regions iad,fra,nrt` or other explicit

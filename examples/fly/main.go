@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/signal"
 	"strings"
@@ -22,6 +23,9 @@ import (
 var errMeasurements = errors.New("one or more measurements failed")
 
 func main() {
+	// net/http can log unsolicited response bytes, including reflected
+	// credentials, independently of the errors we return to the caller.
+	log.SetOutput(io.Discard)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	err := newCommand().ExecuteContext(ctx)
 	stop()

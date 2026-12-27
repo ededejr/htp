@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -114,6 +115,7 @@ func TestOneShotRun(t *testing.T) {
 		switch endpoint {
 		case "POST ":
 			var create struct {
+				Name       string
 				Region     string
 				SkipLaunch bool `json:"skip_launch"`
 				Config     struct {
@@ -122,6 +124,7 @@ func TestOneShotRun(t *testing.T) {
 					Restart     struct{ Policy string }
 					Services    []any
 					Env         map[string]string
+					Metadata    map[string]string
 					Init        struct{ Exec []string }
 				}
 			}
@@ -137,7 +140,7 @@ func TestOneShotRun(t *testing.T) {
 				!slices.Equal(cfg.Init.Exec, []string{"/htp-worker"}) {
 				t.Errorf("unexpected Machine request: %+v", create)
 			}
-			fmt.Fprint(w, `{"id":"abc","region":"yyz","private_ip":"fdaa:0:1::2"}`)
+			fmt.Fprintf(w, `{"id":"abc","name":%q,"config":{"metadata":{"htp_probe":%q,"id":"other"}},"region":"yyz","private_ip":"fdaa:0:1::2"}`, create.Name, cfg.Metadata["htp_probe"])
 		case "GET /abc/wait":
 			state := r.URL.Query().Get("state")
 			calls[len(calls)-1] += " " + state
@@ -167,9 +170,136 @@ func TestOneShotRun(t *testing.T) {
 	}
 }
 
+func TestRecoverUncertainCreate(t *testing.T) {
+	for _, tc := range []struct {
+		name, reply, list string
+		wantDeletes       int
+	}{
+		{"missing ID", `{"name":"$name",$config}`, "", 1},
+		{"duplicate ID", `{"name":"$name",$config,"id":"abc","id":"def"}`, "", 1},
+		{"mixed case ID", `{"name":"$name",$config,"id":"abc","ID":"def"}`, "", 1},
+		{"escaped ID", `{"name":"$name",$config,"id":"abc","\u0069d":"abc"}`, "", 1},
+		{"null ID", `{"name":"$name",$config,"id":"abc","id":null}`, "", 1},
+		{"wrong name", `{"id":"abc","name":"other",$config}`, "", 1},
+		{"wrong marker", `{"id":"abc","name":"$name","config":{"metadata":{"htp_probe":"other"}}}`, "", 1},
+		{"duplicate marker", `{"id":"abc","name":"$name","config":{"metadata":{"htp_probe":"other","htp_probe":"$marker"}}}`, "", 1},
+		{"missing config", `{"id":"abc","name":"$name","config":null}`, "", 1},
+		{"incomplete reply", `{"name":"$name",$config,"id":"abc"`, "", 1},
+		{"cancel during create", "", "", 1},
+		{"unconfirmed deletion", `{}`, "", 1},
+		{"conflicting matches", `{}`, `[{"name":"$name","id":"owned",$config},{"name":"$name","id":"def",$config}]`, 0},
+		{"ambiguous lookup", `{}`, `[{"name":"$name","id":"abc","ID":"owned",$config}]`, 0},
+		{"repeated name", `{}`, `[{"name":"other","name":"$name","id":"owned",$config}]`, 0},
+		{"reused name", `{}`, `[{"name":"$name","id":"owned","config":{"metadata":{"htp_probe":"other"}}}]`, 0},
+		{"wrong name in list", `{}`, `[{"name":"other","id":"owned",$config}]`, 0},
+		{"repeated config", `{}`, `[{"name":"$name","id":"owned","config":{},$config}]`, 0},
+		{"invalid ID", `{}`, `[{"name":"$name","id":"../other",$config}]`, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var name, marker string
+			var fields *strings.Replacer
+			var deletes, lookups int
+			var mu sync.Mutex
+			client := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				switch r.Method + " " + strings.TrimPrefix(r.URL.Path, machines) {
+				case "POST ":
+					var create struct {
+						Name   string
+						Config struct{ Metadata map[string]string }
+					}
+					if json.NewDecoder(r.Body).Decode(&create) != nil || !strings.HasPrefix(create.Name, "htp-") || name != "" {
+						t.Error("expected one named Machine creation")
+					}
+					name = create.Name
+					marker = create.Config.Metadata["htp_probe"]
+					if marker == "" || marker == name {
+						t.Error("missing independent probe marker")
+					}
+					config := fmt.Sprintf(`"config":{"metadata":{"htp_probe":%q}}`, marker)
+					fields = strings.NewReplacer("$name", name, "$marker", marker, "$config", config)
+					if tc.name == "cancel during create" {
+						cancel()
+						return
+					}
+					fmt.Fprint(w, fields.Replace(tc.reply))
+				case "GET ":
+					lookups++
+					if r.URL.Query().Get("metadata.htp_probe") != marker {
+						t.Error("missing metadata filter")
+					}
+					if tc.list != "" {
+						fmt.Fprint(w, fields.Replace(tc.list))
+					} else if tc.name == "missing ID" && lookups == 1 {
+						fmt.Fprint(w, `[]`)
+					} else {
+						fmt.Fprint(w, fields.Replace(`[{"name":"$name","id":"owned",$config}]`))
+					}
+				case "DELETE /owned":
+					deletes++
+					if tc.name == "unconfirmed deletion" {
+						fmt.Fprint(w, `{"ok":false,"ok":true}`)
+					} else {
+						fmt.Fprint(w, `{"ok":true}`)
+					}
+				default:
+					t.Errorf("unsafe request: %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(400)
+				}
+			})
+			_, err := client.Run(ctx, "yyz", testPlan)
+			mu.Lock()
+			defer mu.Unlock()
+			if err == nil || lookups == 0 || deletes != tc.wantDeletes || strings.Contains(err.Error(), "check the app") != (tc.wantDeletes == 0) {
+				t.Fatalf("lookups=%d deletes=%d error=%v", lookups, deletes, err)
+			}
+			if strings.Contains(err.Error(), "did not confirm") != (tc.name == "unconfirmed deletion") {
+				t.Errorf("unexpected deletion result: %v", err)
+			}
+			if ctx.Err() != nil && !errors.Is(err, context.Canceled) {
+				t.Errorf("lost cancellation: %v", err)
+			}
+		})
+	}
+}
+
+func TestPrivateCreateErrors(t *testing.T) {
+	for _, name := range []string{"redirect", "trailer"} {
+		t.Run(name, func(t *testing.T) {
+			client := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+				if name == "redirect" {
+					w.Header().Set("Location", "https://%zz/test-secret")
+					w.WriteHeader(302)
+					return
+				}
+				conn, rw, err := http.NewResponseController(w).Hijack()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer conn.Close()
+				fmt.Fprint(rw, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\ntest-secret\r\n\r\n")
+				rw.Flush()
+			})
+			rows, err := testPlan.Run(t.Context(), client, []string{"yyz"}, 1)
+			if err != nil || len(rows) != 1 || !strings.Contains(rows[0].Error, "create Fly Machine") || strings.Contains(rows[0].Error, "test-secret") {
+				t.Fatalf("expected a safe creation failure, got %+v, %v", rows, err)
+			}
+		})
+	}
+}
+
 func TestRunCleanup(t *testing.T) {
 	for _, tc := range []struct{ name, region, wantError string }{
 		{"wrong placement", "iad", "iad"},
+		{"invalid placement", "test-secret", "invalid region"},
+		{"duplicate placement", "yyz", "invalid region"},
+		{"non-string placement", "invalid", "invalid region"},
+		{"conflicting destruction", "yyz", "destroyed"},
+		{"malformed redirect after ACK", "yyz", "destroyed"},
 		{"public address", "yyz", "private Fly"},
 		{"cancel before launch", "yyz", "context canceled"},
 		{"cancel after ACK", "yyz", "context canceled"},
@@ -193,14 +323,43 @@ func TestRunCleanup(t *testing.T) {
 			client := testClient(t, func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case machines:
-					if tc.name == "public address" {
-						fmt.Fprint(w, `{"id":"def","region":"yyz","private_ip":"2606:4700::1"}`)
+					var create struct {
+						Name   string
+						Config struct{ Metadata map[string]string }
+					}
+					if r.Method != "POST" || json.NewDecoder(r.Body).Decode(&create) != nil {
+						t.Error("expected a create request")
+						w.WriteHeader(400)
 						return
 					}
-					fmt.Fprintf(w, `{"id":"def","region":%q,"private_ip":"fdaa:0:1::2"}`, tc.region)
+					fmt.Fprintf(w, `{"name":%q,"config":{"metadata":{"htp_probe":%q}},`, create.Name, create.Config.Metadata["htp_probe"])
+					if tc.name == "non-string placement" {
+						fmt.Fprint(w, `"region":7,"id":"def"}`)
+						return
+					}
+					if tc.name == "duplicate placement" {
+						fmt.Fprint(w, `"id":"def","region":"iad","region":"yyz","private_ip":"fdaa:0:1::2"}`)
+						return
+					}
+					if tc.name == "public address" {
+						fmt.Fprint(w, `"id":"def","region":"yyz","private_ip":"2606:4700::1"}`)
+						return
+					}
+					fmt.Fprintf(w, `"id":"def","region":%q,"private_ip":"fdaa:0:1::2"}`, tc.region)
 				case machines + "/def/wait":
-					if tc.region != "yyz" {
+					if tc.region != "yyz" || tc.name == "duplicate placement" {
 						t.Error("should have rejected placement")
+					}
+					if r.URL.Query().Get("state") == "destroyed" {
+						switch tc.name {
+						case "conflicting destruction":
+							fmt.Fprint(w, `{"ok":true,"state":"started","state":"destroyed"}`)
+							return
+						case "malformed redirect after ACK":
+							w.Header().Set("Location", "https://%zz/test-secret")
+							w.WriteHeader(302)
+							return
+						}
 					}
 					if tc.name == "cancel before launch" || r.URL.Query().Get("state") == "destroyed" {
 						cancel()
@@ -224,12 +383,15 @@ func TestRunCleanup(t *testing.T) {
 				}
 			})
 			batch, err := client.Run(ctx, "yyz", testPlan)
-			if tc.name == "failed ACK" || tc.name == "cancel after ACK" {
+			switch tc.name {
+			case "failed ACK", "cancel after ACK", "conflicting destruction", "malformed redirect after ACK":
 				if len(batch.Samples) != 2 || batch.Samples[1].Status != 503 {
 					t.Fatal("lost validated results after delivery")
 				}
-			} else if len(batch.Samples) != 0 {
-				t.Fatal("accepted unverified results")
+			default:
+				if len(batch.Samples) != 0 {
+					t.Fatal("accepted unverified results")
+				}
 			}
 			if tc.name == "redirect" {
 				calls, readErr := os.ReadFile(os.Getenv("HTP_FAKE_PROXY_LOG"))

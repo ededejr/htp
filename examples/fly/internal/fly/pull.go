@@ -22,6 +22,12 @@ func (t *tunnel) collect(ctx context.Context, key, region string, p probe.Plan) 
 	reason := "waiting for private results (check worker image and WireGuard)"
 	for {
 		data, retry, err := t.get(ctx, key)
+		if errors.Is(err, errInterrupted) {
+			reason = errInterrupted.Error()
+		}
+		if err != nil && ctx.Err() != nil {
+			return probe.Batch{}, fmt.Errorf("%s: %w", reason, ctx.Err())
+		}
 		if !retry {
 			if err != nil {
 				return probe.Batch{}, err
@@ -32,9 +38,6 @@ func (t *tunnel) collect(ctx context.Context, key, region string, p probe.Plan) 
 			}
 			// Keep the verified measurements even if the ACK is lost.
 			return batch, t.ack(ctx, key)
-		}
-		if errors.Is(err, errInterrupted) {
-			reason = errInterrupted.Error()
 		}
 		select {
 		case <-time.After(500 * time.Millisecond):
@@ -84,14 +87,7 @@ func (t *tunnel) ack(ctx context.Context, key string) error {
 	req.Header.Set("Authorization", "Bearer "+key)
 	resp, err := t.client.Do(req)
 	if err != nil {
-		// net/http errors can quote untrusted response headers, including
-		// a malformed Location, even when redirects are disabled.
-		for _, cause := range []error{context.Canceled, context.DeadlineExceeded} {
-			if errors.Is(err, cause) {
-				return fmt.Errorf("acknowledge worker results: %w", cause)
-			}
-		}
-		return errors.New("could not confirm acknowledgment of worker results")
+		return privateHTTPError(ctx, "acknowledge worker results", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusNoContent {
