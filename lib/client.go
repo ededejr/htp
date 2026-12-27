@@ -66,25 +66,58 @@ func (s Sample) OK() bool {
 
 // Client owns a connection pool and an immutable request template.
 type Client struct {
-	transport *http.Transport
+	transport *clientTransport
 	template  *http.Request
 	opts      RequestOptions
 }
 
+type clientTransport struct {
+	*http.Transport
+	strictH2   bool
+	tunnelOnce sync.Once
+	tunnel     *http.Transport
+}
+
+func (t *clientTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if t.strictH2 && t.Proxy != nil {
+		proxy, err := t.Proxy(req)
+		if err == nil && proxy != nil && proxy.Scheme == "https" {
+			// net/http normally applies the same TLS config to the proxy and
+			// the origin. CONNECT needs HTTP/1.1 on the outer TLS connection.
+			// Only that first dial uses this separate, verified TLS config.
+			// The inner handshake still runs the strict h2 check before sending.
+			t.tunnelOnce.Do(func() {
+				t.tunnel = t.Transport.Clone()
+				// ProxyFromEnvironment uses a single HTTPS proxy. Pin this dialer
+				// to that proxy so it can never be used for a direct connection.
+				t.tunnel.Proxy = http.ProxyURL(proxy)
+				t.tunnel.DialTLSContext = (&tls.Dialer{
+					NetDialer: &net.Dialer{Timeout: t.TLSHandshakeTimeout},
+					Config:    &tls.Config{RootCAs: t.TLSClientConfig.RootCAs},
+				}).DialContext
+			})
+			return t.tunnel.RoundTrip(req)
+		}
+	}
+	return t.Transport.RoundTrip(req)
+}
+
+func (t *clientTransport) CloseIdleConnections() {
+	t.Transport.CloseIdleConnections()
+	if t.tunnel != nil {
+		t.tunnel.CloseIdleConnections()
+	}
+}
+
 var errHTTP2 = errors.New("HTTP/2 over TLS required")
 
-// NewClient validates the target and sizes the connection pool. The default
-// timeout is 10 seconds, including redirects and body reads.
-func NewClient(target string, opts RequestOptions, concurrency int) (*Client, error) {
-	if concurrency < 1 {
-		return nil, errors.New("connections must be at least 1")
-	}
-	if opts.Timeout < 0 {
-		return nil, errors.New("timeout cannot be negative")
-	}
-	if opts.Timeout == 0 {
-		opts.Timeout = 10 * time.Second
-	}
+// ValidateTarget checks whether the request can be prepared without dialing.
+func (opts RequestOptions) ValidateTarget(target string) error {
+	_, err := opts.template(target)
+	return err
+}
+
+func (opts RequestOptions) template(target string) (*http.Request, error) {
 	if opts.Method == "" && opts.Body != "" {
 		opts.Method = http.MethodPost
 	}
@@ -98,6 +131,15 @@ func NewClient(target string, opts RequestOptions, concurrency int) (*Client, er
 	}
 	if (req.URL.Scheme != "http" && req.URL.Scheme != "https") || req.URL.Hostname() == "" {
 		return nil, errors.New("expected an http:// or https:// URL with a host")
+	}
+	switch opts.Protocol {
+	case "", "auto", "http/1.1":
+	case "h2":
+		if req.URL.Scheme != "https" {
+			return nil, errHTTP2
+		}
+	default:
+		return nil, fmt.Errorf("invalid protocol %q, expected auto, http/1.1 or h2", opts.Protocol)
 	}
 	for name, values := range opts.Headers {
 		for _, value := range values {
@@ -125,7 +167,25 @@ func NewClient(target string, opts RequestOptions, concurrency int) (*Client, er
 		}
 		req.URL.RawQuery += url.QueryEscape(opts.TagParam) + "="
 	}
+	return req, nil
+}
 
+// NewClient validates the target and sizes the connection pool. The default
+// timeout is 10 seconds, including redirects and body reads.
+func NewClient(target string, opts RequestOptions, concurrency int) (*Client, error) {
+	if concurrency < 1 {
+		return nil, errors.New("connections must be at least 1")
+	}
+	if opts.Timeout < 0 {
+		return nil, errors.New("timeout cannot be negative")
+	}
+	if opts.Timeout == 0 {
+		opts.Timeout = 10 * time.Second
+	}
+	req, err := opts.template(target)
+	if err != nil {
+		return nil, err
+	}
 	transport := &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
 		DialContext:           (&net.Dialer{Timeout: opts.Timeout, KeepAlive: 30 * time.Second}).DialContext,
@@ -140,12 +200,7 @@ func NewClient(target string, opts RequestOptions, concurrency int) (*Client, er
 		DisableKeepAlives:     opts.Fresh,
 		ForceAttemptHTTP2:     opts.Protocol != "http/1.1",
 	}
-	switch opts.Protocol {
-	case "", "auto", "http/1.1":
-	case "h2":
-		if req.URL.Scheme != "https" {
-			return nil, errHTTP2
-		}
+	if opts.Protocol == "h2" {
 		// Reject fallback before sending a request, including non-idempotent bodies.
 		transport.TLSClientConfig.VerifyConnection = func(cs tls.ConnectionState) error {
 			if cs.NegotiatedProtocol != "h2" {
@@ -153,10 +208,12 @@ func NewClient(target string, opts RequestOptions, concurrency int) (*Client, er
 			}
 			return nil
 		}
-	default:
-		return nil, fmt.Errorf("invalid protocol %q, expected auto, http/1.1 or h2", opts.Protocol)
 	}
-	return &Client{transport: transport, template: req, opts: opts}, nil
+	return &Client{
+		transport: &clientTransport{Transport: transport, strictH2: opts.Protocol == "h2"},
+		template:  req,
+		opts:      opts,
+	}, nil
 }
 
 // Close releases idle connections. Call it after all requests have completed.
@@ -182,7 +239,7 @@ func (c *Client) Do(ctx context.Context, sequence int, body io.Writer) Sample {
 	if c.opts.Fresh {
 		// DisableKeepAlives alone still allows concurrent HTTP/2 requests
 		// to acquire the same connection before its first stream starts.
-		transport = transport.Clone()
+		transport = &clientTransport{Transport: transport.Clone(), strictH2: transport.strictH2}
 		defer transport.CloseIdleConnections()
 	}
 	start := time.Now()
@@ -219,13 +276,17 @@ func (c *Client) Do(ctx context.Context, sequence int, body io.Writer) Sample {
 				s.Error = "output"
 			}
 		}
-		if err == nil && body == nil {
-			s.Bytes, err = io.Copy(io.Discard, resp.Body)
-		} else if err == nil {
-			out := &responseOutput{Writer: body}
-			s.Bytes, err = io.Copy(out, resp.Body)
-			if out.failed {
-				s.Error = "output"
+		// After a 101 the body is a live upgraded socket. It has no HTTP
+		// message boundary and is no longer covered by the request deadline.
+		if err == nil && resp.StatusCode != http.StatusSwitchingProtocols {
+			if body == nil {
+				s.Bytes, err = io.Copy(io.Discard, resp.Body)
+			} else {
+				out := &responseOutput{Writer: body}
+				s.Bytes, err = io.Copy(out, resp.Body)
+				if out.failed {
+					s.Error = "output"
+				}
 			}
 		}
 		if closeErr := resp.Body.Close(); err == nil {
@@ -251,8 +312,12 @@ func (c *Client) Do(ctx context.Context, sequence int, body io.Writer) Sample {
 		var urlErr *url.Error
 		if errors.As(err, &urlErr) {
 			err = urlErr.Err
-			// Malformed Location headers can put a second URL in the cause.
-			if strings.Contains(err.Error(), "://") || strings.Contains(err.Error(), "?") {
+			// net/http quotes the entire malformed Location in an untyped
+			// parse error, including relative paths and scheme-relative URLs.
+			if strings.HasPrefix(err.Error(), "failed to parse Location header") {
+				s.Error = "redirect"
+				err = errors.New("invalid redirect location")
+			} else if strings.Contains(err.Error(), "//") || strings.Contains(err.Error(), "?") {
 				err = errors.New("request failed, URL omitted")
 			}
 		}
