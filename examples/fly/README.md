@@ -109,8 +109,14 @@ regions’ results. There is no persistent result store. The compiled
 controller exits 2 when a report includes a failed attempt or region.
 `go run` reports that exit code in its diagnostic.
 
-On cancellation the controller requests forced deletion. If it loses the
-creation response or stops before launch, a stopped Machine can remain.
+The controller keeps raw provider errors out of reports and suppresses
+HTTP library logs that can include response bytes. It still reports the
+failed operation, HTTP status when available and cleanup failures.
+
+On cancellation the controller requests forced deletion. It only starts
+or deletes a Machine when the creation reply identifies it unambiguously.
+A missing or repeated ID, a lost creation reply or an interruption before
+launch can leave a stopped Machine behind.
 Check `fly machine list -a "$HTP_FLY_APP"` after an interrupted run. Remove
 any leftover probe with `fly machine destroy MACHINE_ID --force -a "$HTP_FLY_APP"`.
 
