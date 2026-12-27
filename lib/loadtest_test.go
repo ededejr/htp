@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"math"
 	"net"
 	"net/http"
@@ -303,6 +304,35 @@ func TestLoadSummaryWithAndWithoutObserver(t *testing.T) {
 	if len(observed) != 3 || observed[0].URL != server.URL+"/final" || observed[0].CacheStatus != "HIT" ||
 		observed[0].FirstByte <= 0 || observed[0].RemoteAddr == "" || observed[2].ErrorDetail == "" {
 		t.Fatalf("incomplete observed samples: %+v", observed)
+	}
+}
+
+func TestLoadSummaryReplaysBodyAcrossRedirects(t *testing.T) {
+	const payload = "sample body"
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil || string(body) != payload || r.Method != http.MethodPost || r.Header.Get("X-Test") != "original" {
+			t.Errorf("unexpected %s %s, body %q, header %q, error %v", r.Method, r.URL, body, r.Header.Get("X-Test"), err)
+		}
+		hits.Add(1)
+		switch r.URL.Path {
+		case "/start":
+			http.Redirect(w, r, "/end", http.StatusTemporaryRedirect)
+		case "/end":
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	plan := LoadPlan{
+		Target: server.URL + "/start", Connections: 4, Requests: 24, Measure: MeasureHeaders,
+		Options: RequestOptions{Body: payload, Headers: http.Header{"X-Test": {"original"}}},
+	}
+	s, _, err := RunLoadTestContext(t.Context(), plan)
+	if err != nil || hits.Load() != 48 || s.Statuses["204"] != 24 || s.Successes != 24 || s.FastestUs <= 1 {
+		t.Fatalf("got %d requests, summary %+v, error %v", hits.Load(), s, err)
 	}
 }
 

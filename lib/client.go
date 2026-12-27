@@ -431,7 +431,13 @@ func (c *Client) Do(ctx context.Context, sequence int, body io.Writer) Sample {
 	ctx, cancel := context.WithTimeout(ctx, c.opts.Timeout)
 	defer cancel()
 
-	req := c.template.Clone(ctx)
+	var req *http.Request
+	if c.summaryOnly && c.opts.TagParam == "" {
+		// Only unobserved, untagged attempts share the immutable URL and headers.
+		req = c.template.WithContext(ctx)
+	} else {
+		req = c.template.Clone(ctx)
+	}
 	if c.opts.Body != "" {
 		// NewRequest captures a strings.Reader, so replay cannot fail.
 		req.Body, _ = req.GetBody()
@@ -448,7 +454,7 @@ func (c *Client) Do(ctx context.Context, sequence int, body io.Writer) Sample {
 	}
 	start := time.Now()
 	trace := &hopTrace{}
-	req = req.WithContext(httptrace.WithClientTrace(ctx, trace.hooks(start, c.summaryOnly)))
+	*req = *req.WithContext(httptrace.WithClientTrace(ctx, trace.hooks(start, c.summaryOnly)))
 	client := http.Client{Transport: transport}
 	crossedOrigin := false
 	client.CheckRedirect = func(next *http.Request, via []*http.Request) error {
@@ -640,7 +646,13 @@ func requestError(err error, hasResponse bool) string {
 // Trace callbacks may overlap or arrive after RoundTrip returns. Only publish a
 // snapshot, and match parallel TCP attempts by address (Happy Eyeballs).
 type hopTrace struct {
-	mu                 sync.Mutex
+	mu        sync.Mutex
+	firstByte time.Duration
+	reused    bool
+	*hopDetails
+}
+
+type hopDetails struct {
 	sample             Sample
 	dnsStart, tlsStart time.Time
 	dials              map[string]time.Time
@@ -652,15 +664,21 @@ type hopTrace struct {
 func (t *hopTrace) snapshot() Sample {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.sample
+	s := Sample{FirstByte: t.firstByte, Reused: t.reused}
+	if t.hopDetails != nil {
+		s = t.sample
+		s.FirstByte = t.firstByte
+		s.Reused = t.reused
+	}
+	return s
 }
 
 func (t *hopTrace) hooks(start time.Time, summaryOnly bool) *httptrace.ClientTrace {
 	firstByte := func() {
 		t.mu.Lock()
 		defer t.mu.Unlock()
-		if t.sample.FirstByte == 0 {
-			t.sample.FirstByte = time.Since(start)
+		if t.firstByte == 0 {
+			t.firstByte = time.Since(start)
 		}
 	}
 	if summaryOnly {
@@ -668,11 +686,12 @@ func (t *hopTrace) hooks(start time.Time, summaryOnly bool) *httptrace.ClientTra
 			GotConn: func(info httptrace.GotConnInfo) {
 				t.mu.Lock()
 				defer t.mu.Unlock()
-				t.sample.Reused, _ = acquire(info, nil)
+				t.reused, _ = acquire(info, nil)
 			},
 			GotFirstResponseByte: firstByte,
 		}
 	}
+	t.hopDetails = &hopDetails{}
 	var hooks httptrace.ClientTrace
 	hooks = httptrace.ClientTrace{
 		DNSStart: func(httptrace.DNSStartInfo) {
@@ -721,7 +740,7 @@ func (t *hopTrace) hooks(start time.Time, summaryOnly bool) *httptrace.ClientTra
 			t.mu.Lock()
 			defer t.mu.Unlock()
 			reused, ownDial := acquire(info, &hooks)
-			t.sample.Reused = reused
+			t.reused = reused
 			// Freeze setup timings at acquisition. Callbacks lack a
 			// connection ID, so omit ambiguous phases on transport retry.
 			if t.acquired || !ownDial {
