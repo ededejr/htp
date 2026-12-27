@@ -220,6 +220,7 @@ func TestRunCleanup(t *testing.T) {
 		{"wrong placement", "iad", "iad"},
 		{"invalid placement", "test-secret", "invalid region"},
 		{"duplicate placement", "yyz", "invalid region"},
+		{"non-string placement", "invalid", "invalid region"},
 		{"conflicting destruction", "yyz", "destroyed"},
 		{"malformed redirect after ACK", "yyz", "destroyed"},
 		{"public address", "yyz", "private Fly"},
@@ -245,6 +246,10 @@ func TestRunCleanup(t *testing.T) {
 			client := testClient(t, func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case machines:
+					if tc.name == "non-string placement" {
+						fmt.Fprint(w, `{"region":7,"id":"def"}`)
+						return
+					}
 					if tc.name == "duplicate placement" {
 						fmt.Fprint(w, `{"id":"def","region":"iad","region":"yyz","private_ip":"fdaa:0:1::2"}`)
 						return

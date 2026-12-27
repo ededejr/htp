@@ -34,7 +34,7 @@ var (
 )
 
 // encoding/json normally accepts the last value for a repeated key. Treat a
-// repeated lifecycle field as missing, so an ambiguous ID cannot authorize a
+// repeated or mistyped field as missing, so an ambiguous ID cannot authorize a
 // deletion and a unique ID still permits cleanup after a placement failure.
 type machineField[T string | bool] struct {
 	value T
@@ -48,7 +48,13 @@ func (f *machineField[T]) UnmarshalJSON(data []byte) error {
 		return nil
 	}
 	f.seen = true
-	return json.Unmarshal(data, &f.value)
+	// The enclosing object is valid JSON. A wrong field type must not
+	// prevent decoding another field needed for cleanup.
+	if err := json.Unmarshal(data, &f.value); err != nil {
+		var zero T
+		f.value = zero
+	}
+	return nil
 }
 
 // New targets an existing app. Its Machines inherit the app's secrets, so use
