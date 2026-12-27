@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -49,33 +50,96 @@ func run(ctx context.Context, listen func(string, string) (net.Listener, error))
 	if err != nil || len(digest) != sha256.Size {
 		return errors.New("invalid token digest")
 	}
-	var plan probe.Plan
-	if err := json.Unmarshal([]byte(os.Getenv("HTP_PLAN")), &plan); err != nil {
+	var initial *result
+	switch os.Getenv("HTP_PRIVATE_PLAN") {
+	case "1":
+		if os.Getenv("HTP_PLAN") != "" {
+			return errors.New("conflicting probe plans")
+		}
+	case "":
+		// Preserve the original one-shot GET worker's measure-before-bind flow.
+		var plan probe.Plan
+		if json.Unmarshal([]byte(os.Getenv("HTP_PLAN")), &plan) != nil || plan.Private() {
+			return errors.New("invalid probe plan")
+		}
+		legacy, cancel := context.WithTimeout(ctx, 180*time.Second)
+		initial, err = measure(legacy, plan)
+		cancel()
+		if err != nil {
+			return err
+		}
+	default:
 		return errors.New("invalid probe plan")
 	}
-
-	// MeasureJSON validates the plan before issuing any requests. Failed HTTP
-	// attempts are samples too. The controller classifies them after retrieval.
-	measure, cancel := context.WithTimeout(ctx, 180*time.Second)
-	results, err := plan.MeasureJSON(measure)
-	cancel()
-	status := http.StatusOK
-	if errors.Is(err, probe.ErrResultsTooLarge) {
-		// Report the terminal failure privately, without any partial samples.
-		status = http.StatusRequestEntityTooLarge
-	} else if err != nil {
-		return err
-	}
-	ctx, stop := context.WithTimeout(ctx, 45*time.Second)
-	defer stop()
 	ln, err := listen("tcp6", netip.AddrPortFrom(ip, probe.ResultPort).String())
 	if err != nil {
 		return err
 	}
-	return serve(ctx, ln, digest, status, results)
+	return serve(ctx, ln, digest, initial)
 }
 
-func serve(ctx context.Context, ln net.Listener, digest []byte, status int, results []byte) error {
+type result struct {
+	status      int
+	contentType string
+	data        []byte
+}
+
+func measure(ctx context.Context, plan probe.Plan) (*result, error) {
+	data, err := plan.MeasureJSON(ctx)
+	if errors.Is(err, probe.ErrResultsTooLarge) {
+		return &result{status: http.StatusRequestEntityTooLarge}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	contentType := "application/x-ndjson"
+	if len(plan.Args) != 0 {
+		contentType = "application/json"
+	}
+	return &result{status: http.StatusOK, contentType: contentType, data: data}, nil
+}
+
+// A lost reply must never repeat a write. Only the first valid submission
+// reaches the worker, and retries must match the accepted bytes.
+type submission struct {
+	mu    sync.Mutex
+	hash  *[sha256.Size]byte
+	plans chan probe.Plan
+}
+
+func (s *submission) put(body io.Reader) int {
+	data, err := io.ReadAll(io.LimitReader(body, probe.MaxPlanBytes+1))
+	if err != nil {
+		return http.StatusBadRequest
+	}
+	if len(data) > probe.MaxPlanBytes {
+		return http.StatusRequestEntityTooLarge
+	}
+	hash := sha256.Sum256(data)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.hash != nil {
+		if *s.hash != hash {
+			return http.StatusConflict
+		}
+		return http.StatusNoContent
+	}
+	var plan probe.Plan
+	if json.Unmarshal(data, &plan) != nil || !plan.Private() || plan.Validate() != nil {
+		return http.StatusBadRequest
+	}
+	s.hash = &hash
+	s.plans <- plan
+	return http.StatusNoContent
+}
+
+func serve(ctx context.Context, ln net.Listener, digest []byte, initial *result) error {
+	var job submission
+	if initial == nil {
+		job.plans = make(chan probe.Plan, 1)
+	}
+	var published atomic.Pointer[result]
+	published.Store(initial)
 	acked := make(chan struct{})
 	ack := sync.OnceFunc(func() { close(acked) })
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -86,16 +150,27 @@ func serve(ctx context.Context, ln net.Listener, digest []byte, status int, resu
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
+		out := published.Load()
 		switch {
+		case job.plans != nil && r.Method == http.MethodPut && r.URL.Path == "/plan":
+			w.WriteHeader(job.put(r.Body))
 		case r.Method == http.MethodGet && r.URL.Path == "/results":
-			if status != http.StatusOK {
-				w.WriteHeader(status)
+			if out == nil {
+				w.WriteHeader(http.StatusAccepted)
 				return
 			}
-			w.Header().Set("Content-Type", "application/x-ndjson")
-			w.Header().Set("Content-Length", strconv.Itoa(len(results)))
-			w.Write(results)
+			if out.status != http.StatusOK {
+				w.WriteHeader(out.status)
+				return
+			}
+			w.Header().Set("Content-Type", out.contentType)
+			w.Header().Set("Content-Length", strconv.Itoa(len(out.data)))
+			w.Write(out.data)
 		case r.Method == http.MethodPost && r.URL.Path == "/ack":
+			if out == nil || out.status != http.StatusOK {
+				w.WriteHeader(http.StatusConflict)
+				return
+			}
 			w.WriteHeader(http.StatusNoContent)
 			ack()
 		default:
@@ -106,22 +181,42 @@ func serve(ctx context.Context, ln net.Listener, digest []byte, status int, resu
 		Handler: handler, MaxHeaderBytes: 4096,
 		ReadTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second, IdleTimeout: 5 * time.Second,
 	}
-	defer server.Close()
 	done := make(chan error, 1)
-	go func() { done <- server.Serve(ln) }()
+	go func() {
+		done <- server.Serve(ln)
+		close(done)
+	}()
+	defer func() {
+		// Close can run before Serve registers the listener.
+		server.Close()
+		<-done
+	}()
+	if initial == nil {
+		select {
+		case err := <-done:
+			return err
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(45 * time.Second):
+			return context.DeadlineExceeded
+		case plan := <-job.plans:
+			// The Machine owns measurement, independent of the PUT connection.
+			out, err := measure(ctx, plan)
+			if err != nil {
+				out = &result{status: http.StatusInternalServerError}
+			}
+			published.Store(out)
+		}
+	}
+	ctx, stop := context.WithTimeout(ctx, 45*time.Second)
+	defer stop()
 	select {
 	case err := <-done:
 		return err
 	case <-ctx.Done():
-		// Close can run before Serve has registered the listener. Wait
-		// for Serve to release it before returning to the owner.
-		server.Close()
-		<-done
 		return ctx.Err()
 	case <-acked:
 		// Let the 204 reach the controller before closing the Machine.
-		err := server.Shutdown(ctx)
-		<-done
-		return err
+		return server.Shutdown(ctx)
 	}
 }

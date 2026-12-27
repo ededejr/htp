@@ -2,6 +2,7 @@ FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 COPY lib ./lib
+COPY cmd ./cmd
 COPY examples/fly/internal/probe ./examples/fly/internal/probe
 COPY examples/fly/worker ./examples/fly/worker
 ARG TARGETOS

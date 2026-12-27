@@ -117,15 +117,30 @@ func (c *Client) Run(ctx context.Context, region string, p probe.Plan) (batch pr
 	if err != nil {
 		return batch, errors.New("install flyctl (fly) for private result collection")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	limit := 5 * time.Minute
+	if p.Private() {
+		limit += p.Budget()
+	}
+	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 
 	// Only the verifier is visible in the Machine configuration. The
 	// controller's Fly credential never goes to the worker.
 	key := rand.Text()
-	plan, err := json.Marshal(p)
-	if err != nil {
-		return batch, err
+	env := map[string]string{
+		"HTP_REGION":       region,
+		"HTP_TOKEN_SHA256": fmt.Sprintf("%x", sha256.Sum256([]byte(key))),
+	}
+	if p.Private() {
+		// Command arguments can contain credentials. Send them only
+		// through the private tunnel after checking placement.
+		env["HTP_PRIVATE_PLAN"] = "1"
+	} else {
+		plan, err := json.Marshal(p)
+		if err != nil {
+			return batch, err
+		}
+		env["HTP_PLAN"] = string(plan)
 	}
 	// A lost create reply must not force us to guess an ID or repeat the POST.
 	identity := probeIdentity{name: "htp-" + strings.ToLower(rand.Text()), marker: rand.Text()}
@@ -134,13 +149,10 @@ func (c *Client) Run(ctx context.Context, region string, p probe.Plan) (batch pr
 		"region":      region,
 		"skip_launch": true,
 		"config": map[string]any{
-			"image":    c.image,
-			"metadata": map[string]string{"htp_probe": identity.marker},
-			"init":     map[string][]string{"exec": {"/htp-worker"}},
-			"env": map[string]string{
-				"HTP_PLAN": string(plan), "HTP_REGION": region,
-				"HTP_TOKEN_SHA256": fmt.Sprintf("%x", sha256.Sum256([]byte(key))),
-			},
+			"image":        c.image,
+			"metadata":     map[string]string{"htp_probe": identity.marker},
+			"init":         map[string][]string{"exec": {"/htp-worker"}},
+			"env":          env,
 			"auto_destroy": true,
 			"restart":      map[string]string{"policy": "no"},
 		},

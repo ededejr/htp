@@ -116,9 +116,6 @@ func validateRequestTarget(target string) error {
 }
 
 func runRequestConfig(ctx context.Context, out io.Writer, cfg requestConfig) error {
-	if cfg.Timeout <= 0 {
-		return fmt.Errorf("timeout must be positive")
-	}
 	repeat := cfg.Count > 0 || cfg.Duration > 0
 	var body io.Writer
 	if !repeat && !cfg.JSON && !cfg.Trace {
@@ -174,6 +171,13 @@ func runRequestConfig(ctx context.Context, out io.Writer, cfg requestConfig) err
 		failed = failed || !sample.OK()
 		switch {
 		case cfg.JSON:
+			// A bounded output may know that an unescaped record is already too
+			// large. Let it reject the sample before encoding a full copy.
+			if bounded, ok := out.(interface{ CheckSample(lib.Sample) error }); ok {
+				if err := bounded.CheckSample(sample); err != nil {
+					return err
+				}
+			}
 			err = enc.Encode(sample)
 		case cfg.Trace || repeat || sample.Error != "":
 			_, err = fmt.Fprintln(out, formatSample(n, sample, cfg.Trace))

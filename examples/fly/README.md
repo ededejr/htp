@@ -1,15 +1,15 @@
-# Run htp on Fly Machines
+### run htp on Fly Machines
 
 Run these commands from the repository root. The [controller](main.go) runs
 on your computer. Each region gets one disposable [worker](worker/main.go)
-that measures the URL and returns a batch over Fly’s
+that runs the same htp command and returns its output over Fly’s
 [private network](https://fly.io/docs/networking/private-networking/).
 
 Use the [worker image](Dockerfile) and controller from the same checkout.
 The ordinary [htp image](../../Dockerfile) remains a standalone CLI. It
 writes to stdout and has no results endpoint.
 
-## Preview the regional run
+### preview the regional run
 
 ```sh
 go run ./examples/fly https://edede.com/ --regions all --dry-run
@@ -33,16 +33,53 @@ limit applies to the encoded batch, including JSON escaping and newlines.
 go run ./examples/fly https://edede.com/ --local --fresh -n 3 --json
 ```
 
-## Prepare Fly once
+### run an htp command
+
+Put the controller flags before `--` and the arguments you’d usually pass
+to `htp` after it. These previews check the command without sending requests.
+
+```sh
+go run ./examples/fly --dry-run --regions iad,lhr -- https://example.org/ -X HEAD
+go run ./examples/fly --dry-run --regions iad,lhr -- bench https://example.org/ -n 20 --rate 5
+go run ./examples/fly --dry-run --regions iad,lhr -- loadtest https://example.org/ -n 50 -c 4
+go run ./examples/fly --dry-run --regions iad,lhr -- compare https://example.org/a https://example.org/b -n 10 --rounds 2
+```
+
+Each region runs the full command. The last example makes 80 attempts
+across two regions, two URLs and two rounds. Warmup requests add traffic
+on each side of every round. A POST runs in every selected region too.
+Check the method, targets and limits before removing `--dry-run`.
+Use `--local` to run once from this computer.
+
+Without the controller’s `--json`, stdout contains the original htp output
+in region order. The controller prints region labels to stderr for multiple
+regions. Use `--json` after `--` for htp’s own JSON. Use it before `--` for one
+document with the parsed plan and a result per region. Each `command`
+contains `exitCode`, `stdout` and `stderr`. Both streams use base64 so binary
+bodies round-trip. After setup, this command decodes each regional report in order.
+
+```sh
+go run ./examples/fly --json --regions iad,lhr -- bench https://example.org/ -n 20 --json |
+  jq '.results[] | {region, error, report: (.command.stdout? | if . then @base64d | fromjson else null end)}'
+```
+
+Commands after `--` have a 256 KiB encoded plan
+limit and a 15-minute execution deadline. Leave room for slow responses.
+If the deadline or output limit is reached, earlier requests may already
+have run even when the region has no usable report.
+
+### prepare Fly once
 
 Remote runs need `fly` on PATH, WireGuard connectivity and a Unix socket
 in the local temporary directory. These instructions were tested with
 flyctl 0.4.59 on macOS. Run `fly auth login` first.
 
 Use a dedicated app with no secrets, services or public IPs. Machines
-inherit app secrets, and the target URL is visible in the Machine’s
-configuration. Use a trusted image and a public URL without credentials
-or sensitive query parameters. Builds and Machines can incur
+inherit app secrets. Use a trusted image. The original single-URL form
+puts its URL in Machine configuration. Use a public URL without credentials
+or sensitive query parameters. Command arguments can be visible in local
+shell history and process listings. Results can contain query strings,
+response headers and bodies. Treat them as private. Builds and Machines can incur
 [Fly charges](https://fly.io/docs/about/pricing/).
 
 Choose a unique app name. Give the app its own private network to isolate
@@ -66,7 +103,7 @@ docker buildx build --pull --platform linux/amd64 --push -f examples/fly/Dockerf
 Use a new tag for each image update. Check `fly ips list -a "$HTP_FLY_APP"`
 to verify that the app has no public IPs.
 
-## Run the regional controller
+### run the regional controller
 
 The controller reports median time to first byte and full download time for
 successful responses, grouped by new and reused connections. `--json` keeps
@@ -86,7 +123,7 @@ fly machine list -a "$HTP_FLY_APP"
 unset FLY_API_TOKEN
 ```
 
-## How results stay private
+### how results stay private
 
 The controller uses the [Machines API](https://docs.fly.io/machines/api/machines-resource)
 to create a stopped Machine with no services or restarts. It checks the
@@ -95,15 +132,20 @@ to that specific address over WireGuard. The local end is a Unix socket in
 a private temporary directory. The controller starts the Machine only
 after the proxy binds the socket.
 
-The worker checks its region, runs the plan once and holds up to 2 MiB of
-JSON Lines in memory. It binds only to its Fly private IPv6 address on port
-8080 after measuring. Other peers on the network may reach that socket.
-Both endpoints require a random token unique to the Machine. Only its
+The worker checks its region and binds only to its Fly private IPv6
+address on port 8080. Other peers on the network may reach that socket.
+All endpoints require a random token unique to the Machine. Only its
 SHA-256 digest goes into the Machine configuration.
 
+For a command after `--`, the controller sends the plan through
+the tunnel with `PUT /plan`. The worker accepts one plan, acknowledges an
+identical retry without repeating the operation, and rejects changes.
+It exits after 45 seconds if no plan arrives. The original single-URL form
+measures before opening the socket.
+
 The controller retries interrupted `GET /results` reads without repeating
-the target requests. It validates the sample count and timings before
-sending `POST /ack`. The worker exits after acknowledgment or 45 seconds
+the operation. It checks the command result or validates the sequence of
+samples before sending `POST /ack`. The worker exits after acknowledgment or 45 seconds
 after measurement, and Fly removes the Machine. Missing or invalid batches
 produce a regional error. A lost acknowledgment or cleanup error preserves
 the verified samples and reports the error. If a remote batch exceeds
@@ -132,8 +174,8 @@ running `fly machine destroy MACHINE_ID --force -a "$HTP_FLY_APP"`.
 `all` is a fixed list of six [Fly regions](https://docs.fly.io/reference/regions)
 (`sjc,iad,lhr,fra,sin,nrt`). Use `--regions iad,fra,nrt` or other explicit
 codes to match the locations available to your account. By default, the
-controller runs up to three Machines at once. Each run allows up to 32 regions
-and 100 requests per region. Timeouts and pauses must fit within 150 seconds
-per region. Unavailable or mismatched regions are reported separately.
+controller runs up to three Machines at once. Each run allows up to 32 regions.
+The original single-URL form allows up to 100 requests per region, with
+all timeouts and pauses fitting in 150 seconds. Unavailable or mismatched regions are reported separately.
 These are data center measurements. A Ray ID identifies the responding
 Cloudflare location, which can differ from the Machine location.

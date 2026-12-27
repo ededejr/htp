@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -21,7 +22,10 @@ import (
 	"github.com/ededejr/htp/lib"
 )
 
-const testToken = "private-test-token"
+const (
+	testToken = "private-test-token"
+	auth      = "Bearer " + testToken
+)
 
 func setup(t *testing.T, target string) {
 	t.Helper()
@@ -31,6 +35,7 @@ func setup(t *testing.T, target string) {
 	}
 	digest := sha256.Sum256([]byte(testToken))
 	t.Setenv("HTP_PLAN", string(plan))
+	t.Setenv("HTP_PRIVATE_PLAN", "")
 	t.Setenv("HTP_TOKEN_SHA256", hex.EncodeToString(digest[:]))
 	t.Setenv("HTP_REGION", "iad")
 	t.Setenv("FLY_REGION", "iad")
@@ -48,6 +53,7 @@ func TestRejectConfigurationBeforeMeasurement(t *testing.T) {
 		{"FLY_REGION", "fra"}, {"HTP_REGION", ""},
 		{"HTP_TOKEN_SHA256", ""}, {"HTP_TOKEN_SHA256", "ab"}, {"HTP_TOKEN_SHA256", strings.Repeat("z", 64)},
 		{"HTP_PLAN", "{"}, {"HTP_PLAN", "{}"},
+		{"HTP_PRIVATE_PLAN", "1"}, {"HTP_PLAN", `{"args":["` + target.URL + `"]}`},
 	} {
 		t.Run(tc.key, func(t *testing.T) {
 			t.Setenv(tc.key, tc.value)
@@ -66,6 +72,118 @@ func TestPrivateResults(t *testing.T) {
 	t.Run("too large", func(t *testing.T) { testResults(t, true) })
 }
 
+type workerRequest func(method, path, auth string, data []byte, statuses ...int) []byte
+
+func startWorker(t *testing.T, ctx context.Context, attempts *atomic.Int32, beforeBind int32, contentType string) (workerRequest, <-chan error) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	done := make(chan error, 1)
+	go func() {
+		done <- run(ctx, func(network, addr string) (net.Listener, error) {
+			if network != "tcp6" || addr != "[fdaa:1::2]:8080" || attempts.Load() != beforeBind {
+				t.Errorf("unexpected bind %s %s after %d attempts", network, addr, attempts.Load())
+			}
+			return ln, nil
+		})
+	}()
+	request := func(method, path, auth string, data []byte, statuses ...int) []byte {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, method, "http://"+ln.Addr().String()+path, bytes.NewReader(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Close = true // Reconnect for each read.
+		if auth != "" {
+			req.Header.Set("Authorization", auth)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil || !slices.Contains(statuses, resp.StatusCode) || resp.Header.Get("Cache-Control") != "no-store" {
+			t.Fatalf("%s %s: got %d with %v, want %v and no-store", method, path, resp.StatusCode, err, statuses)
+		}
+		if resp.StatusCode == 200 {
+			if resp.Header.Get("Content-Length") != strconv.Itoa(len(body)) || resp.Header.Get("Content-Type") != contentType {
+				t.Fatal("missing result metadata")
+			}
+		} else if len(body) > 0 {
+			t.Error("unexpected response data")
+		}
+		return body
+	}
+	return request, done
+}
+
+func TestPrivatePlanRunsOnce(t *testing.T) {
+	var attempts atomic.Int32
+	started, release := make(chan struct{}), make(chan struct{})
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if r.Method != "POST" || err != nil || string(body) != "payload" {
+			t.Error("expected the submitted write")
+		}
+		if attempts.Add(1) == 1 {
+			close(started)
+		}
+		select {
+		case <-release:
+			w.WriteHeader(http.StatusCreated)
+		case <-r.Context().Done():
+		}
+	}))
+	defer target.Close()
+	setup(t, target.URL)
+	t.Setenv("HTP_PLAN", "")
+	t.Setenv("HTP_PRIVATE_PLAN", "1")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	request, done := startWorker(t, ctx, &attempts, 0, "application/json")
+	plan := probe.Plan{Args: []string{target.URL, "-d", "payload", "--json"}}
+	data, err := json.Marshal(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request("PUT", "/plan", "Bearer wrong", data, 401)
+	request("PUT", "/plan", auth, []byte("{"), 400)
+	request("PUT", "/plan", auth, []byte(`{"args":["--invalid","sensitive"]}`), 400)
+	request("PUT", "/plan", auth, append(bytes.Repeat([]byte(" "), probe.MaxPlanBytes), data...), 413)
+	request("PUT", "/plan", auth, data, 204)
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("write did not start")
+	}
+	request("PUT", "/plan", auth, data, 204)
+	request("PUT", "/plan", auth, bytes.Replace(data, []byte("payload"), []byte("changed"), 1), 409)
+	request("GET", "/results", auth, nil, 202)
+	request("POST", "/ack", auth, nil, 409)
+	close(release)
+	var first []byte
+	for len(first) == 0 {
+		first = request("GET", "/results", auth, nil, 202, 200)
+	}
+	b, err := plan.Decode(first, "iad")
+	var sample lib.Sample
+	if err != nil || b.Command == nil || b.Command.ExitCode != 0 || json.Unmarshal(b.Command.Stdout, &sample) != nil || sample.Status != 201 {
+		t.Fatalf("missing POST result: %v", err)
+	}
+	request("PUT", "/plan", auth, data, 204)
+	if !bytes.Equal(first, request("GET", "/results", auth, nil, 200)) {
+		t.Error("results changed after retry")
+	}
+	request("POST", "/ack", auth, nil, 204)
+	if err := <-done; err != nil || attempts.Load() != 1 {
+		t.Fatalf("expected one POST and a clean exit, got %d and %v", attempts.Load(), err)
+	}
+}
+
 func testResults(t *testing.T, oversized bool) {
 	var attempts atomic.Int32
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -80,66 +198,25 @@ func testResults(t *testing.T, oversized bool) {
 	}))
 	defer target.Close()
 	setup(t, target.URL)
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		done <- run(ctx, func(network, addr string) (net.Listener, error) {
-			if network != "tcp6" || addr != "[fdaa:1::2]:8080" || attempts.Load() != 2 {
-				t.Errorf("unexpected bind %s %s after %d attempts", network, addr, attempts.Load())
-			}
-			return ln, nil
-		})
-	}()
-	request := func(method, path, auth string, status int) []byte {
-		t.Helper()
-		req, err := http.NewRequestWithContext(ctx, method, "http://"+ln.Addr().String()+path, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		req.Close = true // Reconnect for each read.
-		if auth != "" {
-			req.Header.Set("Authorization", auth)
-		}
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer resp.Body.Close()
-		body, err := io.ReadAll(resp.Body)
-		if err != nil || resp.StatusCode != status || resp.Header.Get("Cache-Control") != "no-store" {
-			t.Fatalf("%s %s: got %d with %v, want %d and no-store", method, path, resp.StatusCode, err, status)
-		}
-		if status == 200 {
-			if resp.Header.Get("Content-Length") != strconv.Itoa(len(body)) || resp.Header.Get("Content-Type") != "application/x-ndjson" {
-				t.Fatal("missing result metadata")
-			}
-		} else if len(body) > 0 {
-			t.Error("unexpected response data")
-		}
-		return body
-	}
-	const auth = "Bearer " + testToken
-	request("GET", "/results", "", 401)
-	request("GET", "/results", testToken, 401)
-	request("POST", "/ack", "Bearer wrong", 401)
-	request("GET", "/ack", auth, 404)
-	request("POST", "/results", auth, 404)
+	request, done := startWorker(t, ctx, &attempts, 2, "application/x-ndjson")
+	request("GET", "/results", "", nil, 401)
+	request("GET", "/results", testToken, nil, 401)
+	request("POST", "/ack", "Bearer wrong", nil, 401)
+	request("GET", "/ack", auth, nil, 404)
+	request("POST", "/results", auth, nil, 404)
+	request("PUT", "/plan", auth, nil, 404)
 	if oversized {
-		request("GET", "/results", auth, 413)
+		request("GET", "/results", auth, nil, 413)
 		cancel()
 		if err := <-done; !errors.Is(err, context.Canceled) || attempts.Load() != 2 {
 			t.Fatalf("unexpected oversize handling: %v after %d attempts", err, attempts.Load())
 		}
 		return
 	}
-	first := request("GET", "/results", auth, 200)
-	if !bytes.Equal(first, request("GET", "/results", auth, 200)) || attempts.Load() != 2 {
+	first := request("GET", "/results", auth, nil, 200)
+	if !bytes.Equal(first, request("GET", "/results", auth, nil, 200)) || attempts.Load() != 2 {
 		t.Fatal("reconnecting changed the results or repeated the probe")
 	}
 	lines := bytes.Split(first, []byte("\n"))
@@ -152,7 +229,7 @@ func testResults(t *testing.T, oversized bool) {
 			t.Errorf("expected a failed request on a fresh connection: %+v", sample)
 		}
 	}
-	request("POST", "/ack", auth, 204)
+	request("POST", "/ack", auth, nil, 204)
 	if err := <-done; err != nil {
 		t.Fatalf("acknowledged batch should exit successfully: %v", err)
 	}
@@ -173,7 +250,7 @@ func checkWorkerShutdown(t *testing.T, want error) {
 	if want == context.Canceled {
 		cancel()
 	}
-	if err := serve(ctx, ln, nil, http.StatusOK, nil); !errors.Is(err, want) {
+	if err := serve(ctx, ln, nil, &result{status: http.StatusOK}); !errors.Is(err, want) {
 		t.Fatalf("expected %v, got %v", want, err)
 	}
 	if err := ln.Close(); !errors.Is(err, net.ErrClosed) {

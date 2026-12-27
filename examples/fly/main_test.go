@@ -101,3 +101,65 @@ func TestRegionalProbePreservesPartialResults(t *testing.T) {
 		t.Fatalf("%s %v", out, err)
 	}
 }
+
+func TestCommandPreflightAndPrivateOutput(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		body, _ := io.ReadAll(r.Body)
+		if r.Method != "PATCH" || r.Header.Get("X-Test") != "private-header" || string(body) != "private-body" {
+			t.Error("command changed in transit")
+		}
+		w.WriteHeader(422)
+		w.Write([]byte{0x00, 0xfa, 0xff})
+	}))
+	defer server.Close()
+	args := []string{"--", server.URL, "-X", "PATCH", "-H", "X-Test: private-header", "-d", "private-body"}
+	out, diag, err := invoke(append([]string{"--json", "--dry-run"}, args...)...)
+	if err != nil || !json.Valid([]byte(out)) || strings.Contains(out, "private-") || strings.Contains(out, server.URL) || diag != "" || requests.Load() != 0 {
+		t.Fatalf("unsafe dry run %s %s %v", out, diag, err)
+	}
+	for _, bad := range [][]string{
+		{"--local", "--"}, {"--local", "--", "--help"}, {"--local", "--count", "2", "--", server.URL},
+		{"--local", server.URL, "--", server.URL}, {"--local", "--", "compare", server.URL, "invalid", "-d", "private-body"},
+		{"--local", "--", server.URL, "--duration", "private-body"},
+	} {
+		out, diag, err := invoke(bad...)
+		if err == nil || out != "" || diag != "" || strings.Contains(err.Error(), "private-") || requests.Load() != 0 {
+			t.Fatalf("accepted or leaked invalid command %q %q %v", out, diag, err)
+		}
+	}
+	out, diag, err = invoke(append([]string{"--local", "--json"}, args...)...)
+	var report globalReport
+	if !errors.Is(err, errMeasurements) || diag != "" || requests.Load() != 1 || strings.Contains(out, "private-") || json.Unmarshal([]byte(out), &report) != nil || len(report.Results) != 1 {
+		t.Fatalf("invalid report %s %v", out, err)
+	}
+	result := report.Results[0].Command
+	if result == nil || result.ExitCode != 2 || !bytes.HasSuffix(result.Stdout, []byte{0x00, 0xfa, 0xff}) {
+		t.Fatalf("lost failed binary output: %v", result)
+	}
+}
+
+func TestRegionalCommandsKeepNativeJSON(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { requests.Add(1) }))
+	defer server.Close()
+	for _, args := range [][]string{
+		{server.URL, "--json"}, {"bench", server.URL, "-n", "2", "--json"}, {"loadtest", server.URL, "-n", "2", "--json"}, {"compare", server.URL, server.URL, "-n", "1", "--rounds", "2", "--json"},
+	} {
+		out, diag, err := invoke(append([]string{"--local", "--"}, args...)...)
+		if err != nil || diag != "" || !json.Valid([]byte(out)) {
+			t.Fatalf("%v: %v %q %q", args, err, out, diag)
+		}
+	}
+	if requests.Load() != 9 {
+		t.Fatalf("got %d requests, want 9", requests.Load())
+	}
+}
+
+func TestCommandPreviewUsesSelectedCommand(t *testing.T) {
+	out, _, err := invoke("--dry-run", "--json", "--", "--json", "bench", "https://example.invalid", "-n", "7")
+	if err != nil || !strings.Contains(out, `"operation":"bench"`) || !strings.Contains(out, `"count":7`) || strings.Contains(out, "example.invalid") {
+		t.Fatalf("incorrect preview %s %v", out, err)
+	}
+}

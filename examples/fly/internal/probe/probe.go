@@ -1,4 +1,4 @@
-// Package probe runs a bounded series of GET requests at each requested location.
+// Package probe runs bounded HTTP measurements at each requested location.
 package probe
 
 import (
@@ -16,8 +16,9 @@ import (
 	"github.com/ededejr/htp/lib"
 )
 
-// Plan describes the same sequential GET requests for local and Fly runs.
+// Plan describes a single URL or an htp command for local and Fly runs.
 type Plan struct {
+	Args        []string      `json:"args,omitempty"`
 	Target      string        `json:"target"`
 	Count       int           `json:"count"`
 	Interval    time.Duration `json:"intervalNs"`
@@ -29,9 +30,10 @@ type Plan struct {
 
 // Batch is the response from one probe. Machine startup and teardown are excluded.
 type Batch struct {
-	Region  string        `json:"region"`
-	Elapsed time.Duration `json:"elapsedNs"`
-	Samples []lib.Sample  `json:"samples"`
+	Command *CommandResult `json:"command,omitempty"`
+	Region  string         `json:"region"`
+	Elapsed time.Duration  `json:"elapsedNs"`
+	Samples []lib.Sample   `json:"samples"`
 }
 
 // DecodeBatch reads one htp --json record per request. The runner has
@@ -140,6 +142,9 @@ func Regions(value string) ([]string, error) {
 
 // Validate rejects malformed work before it can allocate a Machine.
 func (p Plan) Validate() error {
+	if p.Private() {
+		return p.validatePrivate()
+	}
 	u, err := url.Parse(p.Target)
 	if err != nil || u.User != nil || u.Fragment != "" {
 		return errors.New("use an HTTP(S) URL without credentials or fragments")
@@ -164,14 +169,19 @@ func (p Plan) Measure(ctx context.Context, region string) (Batch, error) {
 	if err != nil {
 		return Batch{}, err
 	}
-	return DecodeBatch(data, region, p.Count)
+	return p.Decode(data, region)
 }
 
-// MeasureJSON runs one sequential plan. Encode each sample immediately so a
+// MeasureJSON runs one plan. Encode each sample immediately so a
 // target cannot fill the worker's memory with large headers across attempts.
 func (p Plan) MeasureJSON(ctx context.Context) ([]byte, error) {
 	if err := p.Validate(); err != nil {
 		return nil, err
+	}
+	if p.Private() {
+		ctxWithLimit, cancel := context.WithTimeout(ctx, p.Budget())
+		defer cancel()
+		return p.runCommand(ctxWithLimit)
 	}
 	client, err := lib.NewClient(p.Target, lib.RequestOptions{
 		Protocol: p.Protocol, Timeout: p.Timeout, Fresh: p.Fresh, Compression: p.Compression,
@@ -195,12 +205,8 @@ func (p Plan) MeasureJSON(ctx context.Context) ([]byte, error) {
 		}
 		sample := client.Do(ctx, i+1, nil)
 		sample.Headers = nil
-		// Encoder buffers a whole record before writing. JSON escaping can
-		// expand these strings but never shorten them. Keep the exact check
-		// below for records that only exceed the budget after encoding.
-		rawBytes := len(sample.URL) + len(sample.CFRay) + len(sample.CacheStatus) + len(sample.ErrorDetail)
-		if rawBytes > MaxResultBytes-data.Len() {
-			return nil, ErrResultsTooLarge
+		if err := checkSampleSize(sample, MaxResultBytes-data.Len()); err != nil {
+			return nil, err
 		}
 		if err := enc.Encode(sample); err != nil {
 			return nil, err
@@ -288,4 +294,13 @@ func (b Batch) Result(requested string) Result {
 	r.New = timings(fresh)
 	r.Reused = timings(reused)
 	return r
+}
+
+// JSON escaping can expand a single response header several times over.
+// Reject records that cannot fit before the encoder allocates its buffer.
+func checkSampleSize(s lib.Sample, remaining int) error {
+	if len(s.URL)+len(s.CFRay)+len(s.CacheStatus)+len(s.ErrorDetail) > remaining {
+		return ErrResultsTooLarge
+	}
+	return nil
 }

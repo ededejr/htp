@@ -3,8 +3,10 @@ package probe
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -35,7 +37,7 @@ func TestRunPassesCompletePlanAndKeepsMeasurementsOnCleanupError(t *testing.T) {
 	if err != nil || len(rows) != 1 {
 		t.Fatalf("got rows %+v, error %v", rows, err)
 	}
-	if runner.region != "iad" || runner.plan != p {
+	if runner.region != "iad" || !reflect.DeepEqual(runner.plan, p) {
 		t.Fatalf("unexpected invocation: %+v", runner)
 	}
 	got := rows[0]
@@ -151,6 +153,51 @@ func TestResultBudgetIncludesJSONEscaping(t *testing.T) {
 			}
 		} else if err != nil || len(batch.Samples) != 1 || batch.Samples[0].CacheStatus != header {
 			t.Fatalf("lost a valid cache header: %v", err)
+		}
+	}
+}
+
+func TestRejectImpossibleCommandSchedules(t *testing.T) {
+	const target = "https://example.invalid"
+	for _, args := range [][]string{
+		{target, "--data", "payload", "-n", "2", "--interval", "20m"},
+		{"compare", target, target, "--rounds", "4", "--duration", "2m"},
+		{"bench", target, "--warmup", "900", "--rate", "1", "-n", "1"},
+		{"loadtest", target, "--rate", "1"},
+		{target, "--data", strings.Repeat("x", MaxPlanBytes)},
+		{target, "--data", "\xff"},
+	} {
+		if err := (Plan{Args: args}).Validate(); err == nil {
+			t.Fatal("accepted an invalid command schedule or payload")
+		}
+	}
+	// The request cap can terminate a load phase before its duration limit.
+	p := Plan{Args: []string{"bench", target, "--rate", "1", "-n", "2", "-d", "30m"}}
+	if err := p.Validate(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCommandOutputIsBounded(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/header" {
+			w.Header().Set("CF-Ray", strings.Repeat("&", MaxResultBytes))
+			return
+		}
+		io.WriteString(w, strings.Repeat("x", MaxResultBytes))
+	}))
+	defer server.Close()
+	p := Plan{Args: []string{server.URL}}
+	if data, err := p.MeasureJSON(t.Context()); !errors.Is(err, ErrResultsTooLarge) || data != nil {
+		t.Fatalf("accepted %d bytes: %v", len(data), err)
+	}
+	p.Args = []string{server.URL + "/header", "--json"}
+	if data, err := p.MeasureJSON(t.Context()); !errors.Is(err, ErrResultsTooLarge) || data != nil {
+		t.Fatalf("accepted large JSON header: %d bytes %v", len(data), err)
+	}
+	for _, wire := range []string{`{"exitCode":0}`, `{"exitCode":0,"stdout":"","stderr":""}`, `{"exitCode":1,"stdout":"e30K","stderr":""}`, `{"stdout":"e30K","stderr":""}`} {
+		if _, err := p.Decode([]byte(wire), "iad"); err == nil {
+			t.Fatal("accepted incomplete command output")
 		}
 	}
 }

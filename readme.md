@@ -80,10 +80,12 @@ comparing regions.
 
 The [Fly example](examples/fly/README.md) uses a separate worker image.
 It starts a worker per region, collects results over a private network
-and removes the workers. Preview the plan without contacting Fly or the site.
+and removes the workers. Put any htp request, `bench`, `loadtest` or `compare`
+command after `--`. Each region runs the full command. This previews 20
+requests in each of two regions without contacting Fly or the site.
 
 ```sh
-go run ./examples/fly https://edede.com/ --regions all --dry-run
+go run ./examples/fly --regions iad,lhr --dry-run -- bench https://edede.com/ -n 20
 ```
 
 See the [CLI reference](docs/reference.md) for request options, JSON fields,

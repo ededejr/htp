@@ -15,6 +15,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/ededejr/htp/cmd"
 	"github.com/ededejr/htp/examples/fly/internal/fly"
 	"github.com/ededejr/htp/examples/fly/internal/probe"
 	"github.com/spf13/cobra"
@@ -56,14 +57,33 @@ func newCommand() *cobra.Command {
 	var local, asJSON bool
 	p := &report.Plan
 	cmd := &cobra.Command{
-		Use:           "fly <url>",
+		Use:           "fly [url | -- htp-arguments...]",
 		SilenceUsage:  true,
 		SilenceErrors: true,
-		Short:         "Measure a URL from disposable Fly Machines or this computer",
-		Example:       "  go run ./examples/fly https://edede.com --regions all --dry-run\n  go run ./examples/fly https://edede.com --local --json\n  go run ./examples/fly https://edede.com --regions iad,fra,nrt --app my-probes --image registry.fly.io/my-probes:worker-v1",
-		Args:          cobra.ExactArgs(1),
+		Short:         "Run htp measurements from disposable Fly Machines or this computer",
+		Example:       "  go run ./examples/fly https://edede.com --regions all --dry-run\n  go run ./examples/fly https://edede.com --local --json\n  go run ./examples/fly https://edede.com --regions iad,fra,nrt --app my-probes --image registry.fly.io/my-probes:worker-v1\n  go run ./examples/fly --dry-run -- bench https://example.org -n 10",
+
 		RunE: func(cmd *cobra.Command, args []string) error {
-			p.Target = args[0]
+			f := cmd.Flags()
+			changed := func(flags ...string) bool {
+				for _, name := range flags {
+					if f.Changed(name) {
+						return true
+					}
+				}
+				return false
+			}
+			if dash := cmd.ArgsLenAtDash(); dash >= 0 {
+				if dash != 0 || len(args) == 0 || changed("count", "timeout", "interval", "protocol", "fresh", "compression") {
+					return errors.New("use only controller flags before -- and an htp command after it")
+				}
+				*p = probe.Plan{Args: args}
+			} else {
+				if len(args) != 1 {
+					return errors.New("provide a URL or -- followed by htp arguments")
+				}
+				p.Target = args[0]
+			}
 			if err := p.Validate(); err != nil {
 				return err
 			}
@@ -88,7 +108,7 @@ func newCommand() *cobra.Command {
 			}
 			out := cmd.OutOrStdout()
 			if report.DryRun {
-				return report.write(out, asJSON)
+				return report.write(out, cmd.ErrOrStderr(), asJSON)
 			}
 			ctx := cmd.Context()
 			if local {
@@ -117,14 +137,14 @@ func newCommand() *cobra.Command {
 					return err
 				}
 			}
-			if err := report.write(out, asJSON); err != nil {
+			if err := report.write(out, cmd.ErrOrStderr(), asJSON); err != nil {
 				return err
 			}
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
 			for _, r := range report.Results {
-				if r.Error != "" || r.Successful != p.Count {
+				if r.Error != "" || r.Successful != p.Count || len(p.Args) > 0 && (r.Command == nil || r.Command.ExitCode != 0) {
 					return errMeasurements
 				}
 			}
@@ -148,11 +168,47 @@ func newCommand() *cobra.Command {
 	return cmd
 }
 
-func (report globalReport) write(out io.Writer, asJSON bool) error {
+func (report globalReport) write(out, diag io.Writer, asJSON bool) error {
+	p := report.Plan
+	report.Plan.Args = nil
+	if len(p.Args) > 0 {
+		m, err := cmd.PreviewMeasurement(p.Args)
+		if err != nil {
+			return errors.New("invalid htp command")
+		}
+		if asJSON {
+			return report.writeCommandJSON(out, m)
+		}
+		if report.DryRun {
+			_, err := fmt.Fprintf(out, "Dry run · htp %s · %s per location · 15m limit\n%s\nLocations: %s (up to %d at once)\n", m.Operation, m.Method, commandLimits(m), strings.Join(report.Regions, ", "), report.Parallel)
+			return err
+		}
+		for _, r := range report.Results {
+			if r.Error != "" {
+				if _, err := fmt.Fprintf(diag, "%s: %s\n", r.Requested, r.Error); err != nil {
+					return err
+				}
+			}
+			if r.Command == nil {
+				continue
+			}
+			if len(report.Results) > 1 {
+				if _, err := fmt.Fprintf(diag, "[%s] exit %d\n", r.Region, r.Command.ExitCode); err != nil {
+					return err
+				}
+			}
+			if _, err := diag.Write(r.Command.Stderr); err != nil {
+				return err
+			}
+			if _, err := out.Write(r.Command.Stdout); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	if asJSON {
 		return json.NewEncoder(out).Encode(report)
 	}
-	p := report.Plan
 	if report.DryRun {
 		_, err := fmt.Fprintf(out, "Dry run · GET %s\nLocations: %s (up to %d at once)\n%d requests each · %d total · timeout %s · pause %s\nProtocol %s · fresh %t · compression %t\n",
 			p.Target, strings.Join(report.Regions, ", "), report.Parallel, p.Count, p.Count*len(report.Regions), p.Timeout, p.Interval, p.Protocol, p.Fresh, p.Compression)
@@ -188,4 +244,58 @@ func (report globalReport) write(out io.Writer, asJSON bool) error {
 		}
 	}
 	return w.Flush()
+}
+
+// A native htp command owns its own statistics. Emitting zero-valued GET
+// counts beside its output would misrepresent errors and elapsed time.
+func (report globalReport) writeCommandJSON(out io.Writer, m cmd.Measurement) error {
+	type row struct {
+		Requested string               `json:"requested"`
+		Region    string               `json:"region"`
+		Command   *probe.CommandResult `json:"command,omitempty"`
+		Error     string               `json:"error,omitempty"`
+	}
+	results := make([]row, 0, len(report.Results))
+	for _, r := range report.Results {
+		results = append(results, row{r.Requested, r.Region, r.Command, r.Error})
+	}
+	return json.NewEncoder(out).Encode(struct {
+		Operation string          `json:"operation"`
+		Plan      cmd.Measurement `json:"plan"`
+		Regions   []string        `json:"regions"`
+		Parallel  int             `json:"parallel"`
+		DryRun    bool            `json:"dryRun"`
+		Results   []row           `json:"results,omitempty"`
+	}{m.Operation, m, report.Regions, report.Parallel, report.DryRun, results})
+}
+
+func commandLimits(m cmd.Measurement) string {
+	limits := []string{}
+	if m.Rounds > 0 {
+		limits = append(limits, fmt.Sprintf("2 sides × %d round(s), per side per round", m.Rounds))
+	}
+	if m.Count > 0 {
+		limits = append(limits, fmt.Sprintf("count %d", m.Count))
+	}
+	if m.Duration > 0 {
+		limits = append(limits, "duration "+m.Duration.String())
+	}
+	if m.Interval > 0 {
+		limits = append(limits, "pause "+m.Interval.String())
+	}
+	if m.Warmup > 0 {
+		limits = append(limits, fmt.Sprintf("warmup %d", m.Warmup))
+	}
+	if m.Operation != "request" {
+		connections := "auto"
+		if m.Connections > 0 {
+			connections = fmt.Sprint(m.Connections)
+		}
+		rate := "unpaced"
+		if m.Rate > 0 {
+			rate = fmt.Sprintf("up to %g/s", m.Rate)
+		}
+		limits = append(limits, "connections "+connections, rate)
+	}
+	return strings.Join(append(limits, "timeout "+m.Timeout.String()), " · ")
 }

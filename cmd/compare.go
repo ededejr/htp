@@ -23,7 +23,7 @@ type comparison struct {
 	Rounds   int                 `json:"rounds"`
 }
 
-func newCompareCommand() *cobra.Command {
+func newCompareCommand(preview *Measurement) *cobra.Command {
 	var opts loadCmdFlags
 	var rounds int
 	cmd := &cobra.Command{
@@ -38,14 +38,26 @@ func newCompareCommand() *cobra.Command {
 				if err != nil {
 					return err
 				}
-				// Check both templates and local proxy routes before either side
-				// can send a write. Each actual run still owns its pool.
-				client, err := lib.NewClient(target, plan.Options, 1)
+				plans[i] = plan
+			}
+			if preview != nil {
+				for _, plan := range plans {
+					if err := plan.Validate(); err != nil {
+						return err
+					}
+				}
+				*preview = loadMeasurement(cmd.Name(), plans[0], opts.request.JSON)
+				preview.Rounds = rounds
+				return nil
+			}
+			// Check both templates and local proxy routes before either side
+			// can send a write. Each actual run still owns its pool.
+			for _, plan := range plans {
+				client, err := lib.NewClient(plan.Target, plan.Options, 1)
 				if err != nil {
 					return err
 				}
 				client.Close()
-				plans[i] = plan
 			}
 			// Alternate starting side and merge the distributions, never the percentiles.
 			var snapshots [2]lib.LoadSnapshot

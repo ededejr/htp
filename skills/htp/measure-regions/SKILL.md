@@ -14,8 +14,9 @@ A normal container measures from its own host.
 
 - `--dry-run` validates and prints a plan without calling the provider or
   target. `all` is a fixed list in [Regions](../../../examples/fly/internal/probe/probe.go).
-  Check the codes and total GET budget before running.
-- `--local` makes real GETs on this computer via `Plan.Measure`. It bypasses
+  Check the codes, method and total workload before running. A command
+  after `--` runs in full per region, including warmup and both comparison sides.
+- `--local` runs the requested operation on this computer via `Plan.Measure`. It bypasses
   the worker image, private proxy and Machines API.
 - For an authorized live run, follow the runbook with a dedicated app,
   trusted image and short-lived token. Machines inherit app secrets. Use a
@@ -25,18 +26,19 @@ A normal container measures from its own host.
 ## Follow one result
 
 1. `Plan.Run` passes a bounded plan to the Fly client, which sends it
-   to the worker as JSON in `HTP_PLAN`. Keep requests sequential
-   per region and bound parallelism across regions. Local and remote runs
+   as JSON in `HTP_PLAN` only for the original single-URL form. Use the
+   authenticated `PUT /plan` for commands. A repeated upload
+   must never rerun a command. Local and remote runs
    share `Plan.MeasureJSON` and the 2 MiB batch limit.
 2. The [Fly client](../../../examples/fly/internal/fly/client.go) checks
    placement and opens a [private proxy](../../../examples/fly/internal/fly/proxy.go)
    before launch. Keep the local Unix socket private. The
    [worker](../../../examples/fly/worker/main.go) binds only to its Fly
-   private IPv6 address after measuring. Authenticate reads and acknowledgments
+   private IPv6 address. Authenticate uploads, reads and acknowledgments
    with a separate random token per Machine. Never print the token.
 3. The [controller](../../../examples/fly/internal/fly/pull.go) retries
-   interrupted reads without repeating the probe. `DecodeBatch` validates
-   one complete line per attempt before acknowledgment. Keep verified
+   interrupted reads without repeating the probe. `Plan.Decode` validates
+   the command output or batch before acknowledgment. Keep verified
    samples on acknowledgment or cleanup errors. Preserve the worker’s
    45-second expiry and the controller’s separate cleanup deadline.
 4. Compare new and reused connections separately. Report sample counts,
@@ -44,7 +46,8 @@ A normal container measures from its own host.
    the responding edge. Attribute the probe to the verified Machine region.
 
 If a report appears missing, capture stdout even on a nonzero exit. The
-controller turns per-request JSON Lines into one JSON document. Check
+controller’s `--json` wraps results in one document. For commands after
+`--`, read `command.exitCode` and decode the base64 output streams. Check
 `results[i].error` for a rejected batch or provider failure, then inspect
 `samples`. When every attempt times out, a valid report still contains
 the failed samples and both `new` and `reused` are null.

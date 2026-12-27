@@ -2,21 +2,24 @@ package cmd
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/ededejr/htp/lib"
 )
 
 func invoke(args ...string) (string, string, error) {
-	root := newRootCommand()
+	root := newRootCommand(nil)
 	var out, stderr bytes.Buffer
 	root.SetArgs(args)
 	root.SetOut(&out)
@@ -171,10 +174,17 @@ func TestRejectInvalidPlansBeforeSendingWrites(t *testing.T) {
 	for _, args := range [][]string{
 		{server.URL, "--count", "0"},
 		{server.URL, "--duration", "0s"},
+		{server.URL, "--timeout", "0"},
+		{server.URL, "--protocol", "h2"},
 		{"bench", server.URL, "-n", "0", "-d", "10ms", "-c", "1", "--rate", "1"},
 		{server.URL, "--max-idle-conns", "-1"},
 		{"bench", server.URL, "-n", "1", "--fresh", "--max-idle-conns", "2"},
 		{"loadtest", server.URL, "-n", "1", "--duration", "0s"},
+		{"bench", server.URL, "-n", "1", "-c", "4097"},
+		{"bench", server.URL, "--count", "1"},
+		{"loadtest", server.URL, "-n", "1", "--rate", "NaN"},
+		{"compare", server.URL, server.URL, "-n", "1", "--warmup", "-1"},
+		{"compare", server.URL, server.URL, "-n", "1", "--rounds", "0"},
 		{"compare", server.URL, server.URL + "?bad=%zz", "--tag-param", "seq", "--warmup", "1", "-n", "2"},
 		{"compare", server.URL, "http://127.0.0.1:65536", "--rounds", "2", "--warmup", "1", "-n", "2"},
 		{"compare", server.URL, "http://127.0.0.1:/", "--warmup", "1", "-n", "1"},
@@ -190,10 +200,116 @@ func TestRejectInvalidPlansBeforeSendingWrites(t *testing.T) {
 		{server.URL, "-H", "User-Agent: first", "-H", "user-agent: second"},
 	} {
 		args = append(args, "--data", "{}", "--json")
+		if _, err := PreviewMeasurement(args); err == nil || requests.Load() != 0 {
+			t.Errorf("preflight %v: error %v, requests %d", args, err, requests.Load())
+		}
 		out, _, err := invoke(args...)
 		if got := requests.Swap(0); err == nil || errors.Is(err, errMeasurements) || got != 0 || out != "" {
 			t.Errorf("%v: got %d requests, stdout %q, error %v", args, got, out, err)
 		}
+	}
+}
+
+func TestRunMeasurementRejectsNonMeasurements(t *testing.T) {
+	for _, args := range [][]string{
+		nil, {"--json"}, {"--help"}, {"bench", "-h"}, {"__help"},
+		{"__complete", "bench"}, {"unknown"}, {"compare", "http://localhost"},
+	} {
+		if _, err := PreviewMeasurement(args); err == nil {
+			t.Errorf("preview accepted %v", args)
+		}
+		var out bytes.Buffer
+		failed, err := RunMeasurement(t.Context(), args, &out, &out)
+		if failed || err == nil || out.Len() != 0 {
+			t.Errorf("%v: failed %v, error %v, output %q", args, failed, err, &out)
+		}
+	}
+}
+
+func TestPreviewMeasurement(t *testing.T) {
+	const target = "http://127.0.0.1/private?key=private"
+	const timeout = 10 * time.Second
+	for _, tc := range []struct {
+		args []string
+		want Measurement
+	}{
+		{[]string{target}, Measurement{Operation: "request", Method: "GET", Count: 1, Timeout: timeout}},
+		{[]string{"-d", "bench", target, "--duration", "3s", "--interval", "500ms"},
+			Measurement{Operation: "request", Method: "POST", Duration: 3 * time.Second, Interval: 500 * time.Millisecond, Timeout: timeout}},
+		{[]string{"--json", "bench", target}, Measurement{Operation: "bench", Method: "GET", Duration: 10 * time.Second, Timeout: timeout, JSON: true}},
+		{[]string{"loadtest", target}, Measurement{Operation: "loadtest", Method: "GET", Count: 1000, Timeout: timeout}},
+		{[]string{"compare", target, target}, Measurement{Operation: "compare", Method: "GET", Duration: 10 * time.Second, Timeout: timeout, Rounds: 1}},
+		{[]string{"--json", "compare", target, target, "-X", "put", "--data", "private", "-H", "X-Test: private",
+			"-n", "7", "-d", "4s", "--timeout", "2s", "-c", "3", "--rate", "1.5", "--warmup", "2", "--rounds", "5"},
+			Measurement{Operation: "compare", Method: "PUT", Count: 7, Duration: 4 * time.Second, Timeout: 2 * time.Second,
+				Connections: 3, Rate: 1.5, Warmup: 2, Rounds: 5, JSON: true}},
+	} {
+		got, err := PreviewMeasurement(tc.args)
+		if err != nil || got != tc.want {
+			t.Errorf("%v: got %+v, error %v, want %+v", tc.args, got, err, tc.want)
+		}
+		data, err := json.Marshal(got)
+		if err != nil || bytes.Contains(data, []byte("private")) {
+			t.Errorf("preview contains private input or cannot be encoded: %s, %v", data, err)
+		}
+	}
+}
+
+func TestRunMeasurement(t *testing.T) {
+	var writes atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writes.Add(1)
+		body, _ := io.ReadAll(r.Body)
+		if r.Method != http.MethodPost || string(body) != "{}" {
+			t.Errorf("unexpected request %s %q", r.Method, body)
+		}
+		if r.URL.Path == "/fail" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+		io.WriteString(w, "body")
+	}))
+	defer server.Close()
+	url := server.URL
+	for _, tc := range []struct {
+		args    []string
+		writes  int32
+		failed  bool
+		stdout  string
+		verbose int
+	}{
+		{[]string{url, "-d", "{}"}, 1, false, "Response status: 200 OK\nbody", 0},
+		{[]string{url, "-d", "{}", "--trace"}, 1, false, "first-byte=", 0},
+		{[]string{url + "/fail", "-d", "{}", "--json"}, 1, true, `"status":503`, 0},
+		{[]string{"bench", url, "--data", "{}", "-n", "1", "-d", "10s", "--warmup", "1", "-v", "--json"}, 2, false, `"measure":"headers"`, 1},
+		{[]string{"loadtest", url, "--data", "{}", "-n", "1", "--json"}, 1, false, `"measure":"body"`, 0},
+		{[]string{"compare", url, url + "/fail", "--data", "{}", "-n", "1", "--rounds", "2", "-v", "--json"}, 4, true, `"delta":null`, 4},
+	} {
+		var out, stderr bytes.Buffer
+		original := slices.Clone(tc.args)
+		if _, err := PreviewMeasurement(tc.args); err != nil || writes.Load() != 0 {
+			t.Fatalf("preflight %v: error %v, writes %d", original, err, writes.Load())
+		}
+		failed, err := RunMeasurement(t.Context(), tc.args, &out, &stderr)
+		if got := writes.Swap(0); got != tc.writes || failed != tc.failed || err != nil {
+			t.Errorf("%v: failed %v, error %v, writes %d", original, failed, err, got)
+		}
+		if !strings.Contains(out.String(), tc.stdout) || strings.Count(stderr.String(), "\n") != tc.verbose {
+			t.Errorf("%v: stdout %q, stderr %q", original, &out, &stderr)
+		}
+		if !slices.Equal(original, tc.args) {
+			t.Errorf("arguments changed from %v to %v", original, tc.args)
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if failed, err := RunMeasurement(ctx, []string{url}, nil, nil); failed || !errors.Is(err, context.Canceled) || writes.Load() != 0 {
+		t.Errorf("canceled: failed %v, error %v, writes %d", failed, err, writes.Load())
+	}
+	reader, writer := io.Pipe()
+	reader.Close()
+	defer writer.Close()
+	if failed, err := RunMeasurement(t.Context(), []string{url, "-d", "{}", "--json"}, writer, nil); failed || !errors.Is(err, io.ErrClosedPipe) {
+		t.Errorf("output: failed %v, error %v", failed, err)
 	}
 }
 
