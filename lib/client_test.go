@@ -346,6 +346,7 @@ func TestClientHidesMalformedRedirectCredentials(t *testing.T) {
 		"https://user:secret@invalid/%zz?token=secret",
 		"//user:secret@invalid/%zz",
 		"/secret/%zz",
+		"https:user:secret@example.invalid",
 	} {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Location", location)
@@ -353,7 +354,7 @@ func TestClientHidesMalformedRedirectCredentials(t *testing.T) {
 		}))
 		s := testClient(t, server.URL, RequestOptions{}).Do(context.Background(), 1, nil)
 		server.Close()
-		if s.Error != "redirect" || strings.Contains(s.ErrorDetail, "secret") {
+		if s.Error != "redirect" || s.URL != server.URL || strings.Contains(s.ErrorDetail, "secret") {
 			t.Errorf("expected a sanitized redirect error: %+v", s)
 		}
 	}
