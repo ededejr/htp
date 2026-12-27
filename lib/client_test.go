@@ -558,6 +558,7 @@ func TestClientProxyIdentity(t *testing.T) {
 		match       bool
 	}{
 		{"http://PROXY.test", "http://proxy.test:080", true},
+		{"http://[0:0:0:0:0:0:0:1]", "http://[::1]", true},
 		{"http://σ.test", "http://ς.test", false}, // Distinct DNS names despite Unicode case folding.
 		{"http://[fe80::1%25en0]", "http://[fe80::1%25EN0]", false},
 	} {
