@@ -4,11 +4,14 @@ package fly
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"os/exec"
 	"regexp"
 	"strings"
 	"time"
@@ -19,7 +22,7 @@ import (
 // Client runs independent probes concurrently against one Fly app.
 type Client struct {
 	machinesURL string
-	logsURL     string
+	app         string
 	image       string
 	token       string
 	http        *http.Client
@@ -31,7 +34,7 @@ var (
 )
 
 // New targets an existing app. Its Machines inherit the app's secrets, so use
-// a dedicated app and a trusted image containing /htp.
+// a dedicated app and a trusted image containing /htp-worker.
 func New(app, image, token string) (*Client, error) {
 	if !validName.MatchString(app) {
 		return nil, errors.New("invalid Fly app name")
@@ -44,7 +47,7 @@ func New(app, image, token string) (*Client, error) {
 	}
 	return &Client{
 		machinesURL: "https://api.machines.dev/v1/apps/" + app + "/machines",
-		logsURL:     "https://api.fly.io/api/v1/apps/" + app + "/logs",
+		app:         app,
 		image:       image,
 		token:       token,
 		http: &http.Client{
@@ -56,35 +59,50 @@ func New(app, image, token string) (*Client, error) {
 
 // Run starts the probe itself as the main process. Check placement before
 // sending requests and let Fly destroy the Machine even if we disconnect.
-func (c *Client) Run(ctx context.Context, region string, p probe.Plan) (stdout []byte, err error) {
-	if !validRegion.MatchString(region) || region == "any" {
-		return nil, errors.New("a specific three-letter Fly region is required")
+func (c *Client) Run(ctx context.Context, region string, p probe.Plan) (batch probe.Batch, err error) {
+	if !validRegion.MatchString(region) || region == "any" || region == "all" {
+		return batch, errors.New("a specific three-letter Fly region is required")
 	}
 	if err := p.Validate(); err != nil {
-		return nil, err
+		return batch, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 4*time.Minute)
+	flyPath, err := exec.LookPath("fly")
+	if err != nil {
+		return batch, errors.New("install flyctl (fly) for private result collection")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 
+	// Only the verifier is visible in the Machine configuration. The
+	// controller's Fly credential never goes to the worker.
+	key := rand.Text()
+	plan, err := json.Marshal(p)
+	if err != nil {
+		return batch, err
+	}
 	create := map[string]any{
 		"region":      region,
 		"skip_launch": true,
 		"config": map[string]any{
-			"image":        c.image,
-			"init":         map[string][]string{"exec": p.Command()},
+			"image": c.image,
+			"init":  map[string][]string{"exec": {"/htp-worker"}},
+			"env": map[string]string{
+				"HTP_PLAN": string(plan), "HTP_REGION": region,
+				"HTP_TOKEN_SHA256": fmt.Sprintf("%x", sha256.Sum256([]byte(key))),
+			},
 			"auto_destroy": true,
 			"restart":      map[string]string{"policy": "no"},
 		},
 	}
 	var machine struct {
 		ID, Region string
-		CreatedAt  string `json:"created_at"`
+		PrivateIP  string `json:"private_ip"`
 	}
 	if err := c.request(ctx, http.MethodPost, "", create, &machine); err != nil {
-		return nil, fmt.Errorf("create Fly Machine (check the app for leftover Machines): %w", err)
+		return batch, fmt.Errorf("create Fly Machine (check the app for leftover Machines): %w", err)
 	}
 	if !validName.MatchString(machine.ID) {
-		return nil, errors.New("create Fly Machine returned no valid ID, check the app for remaining Machines")
+		return batch, errors.New("create Fly Machine returned no valid ID, check the app for remaining Machines")
 	}
 	path := "/" + machine.ID
 	destroyed := false
@@ -99,28 +117,36 @@ func (c *Client) Run(ctx context.Context, region string, p probe.Plan) (stdout [
 		}
 	}()
 	if machine.Region != region {
-		return nil, fmt.Errorf("Fly placed Machine in %q, requested %q", machine.Region, region)
+		return batch, fmt.Errorf("Fly placed Machine in %q, requested %q", machine.Region, region)
 	}
-	created, parseErr := time.Parse(time.RFC3339Nano, machine.CreatedAt)
-	if parseErr != nil || created.IsZero() {
-		return nil, errors.New("invalid Fly Machine creation time")
+	ip, err := probe.PrivateIP(machine.PrivateIP)
+	if err != nil {
+		return batch, err
 	}
 	// A newly created Machine cannot start until provisioning completes.
 	if err := c.wait(ctx, path, "stopped"); err != nil {
-		return nil, err
+		return batch, err
 	}
+	// Establish the private route before allowing any target requests.
+	tunnel, err := c.proxy(ctx, flyPath, ip)
+	if err != nil {
+		return batch, err
+	}
+	defer tunnel.close()
 	if err := c.request(ctx, http.MethodPost, path+"/start", nil, nil); err != nil {
-		return nil, fmt.Errorf("start probe: %w", err)
+		return batch, fmt.Errorf("start probe: %w", err)
 	}
-	// Short probes can finish before we ever observe the started state.
-	if err := c.wait(ctx, path, "destroyed"); err != nil {
-		return nil, err
+	batch, err = tunnel.collect(ctx, key, region, p)
+	if err != nil {
+		return batch, err
+	}
+	cleanup, stop := context.WithTimeout(ctx, 15*time.Second)
+	defer stop()
+	if err := c.wait(cleanup, path, "destroyed"); err != nil {
+		return batch, err
 	}
 	destroyed = true
-	if err := c.checkExit(ctx, path); err != nil {
-		return nil, err
-	}
-	return c.logs(ctx, machine.ID, region, created, p.Count)
+	return batch, nil
 }
 
 func (c *Client) wait(ctx context.Context, path, state string) error {
@@ -143,63 +169,11 @@ func (c *Client) wait(ctx context.Context, path, state string) error {
 	}
 }
 
-type exitEvent struct {
-	Code        *int `json:"exit_code"`
-	GuestCode   *int `json:"guest_exit_code"`
-	Signal      int
-	GuestSignal int  `json:"guest_signal"`
-	OOM         bool `json:"oom_killed"`
-	Stopped     bool `json:"requested_stop"`
-	Restarting  bool
-}
-
-func (c *Client) checkExit(ctx context.Context, path string) error {
-	var events []struct {
-		Type    string
-		Request struct {
-			Exit         *exitEvent `json:"exit_event"`
-			MonitorEvent struct {
-				Exit *exitEvent `json:"exit_event"`
-			}
-		}
-	}
-	if err := c.request(ctx, http.MethodGet, path+"/events", nil, &events); err != nil {
-		return fmt.Errorf("read probe exit: %w", err)
-	}
-	for _, event := range events {
-		if event.Type != "exit" {
-			continue
-		}
-		e := event.Request.MonitorEvent.Exit
-		if e == nil {
-			e = event.Request.Exit
-		}
-		if e == nil || e.Code == nil {
-			break
-		}
-		// Fly uses -1 for an absent signal. htp exits 2 on failed attempts.
-		if e.OOM || e.Stopped || e.Restarting || e.Signal > 0 || e.GuestSignal > 0 {
-			return errors.New("probe terminated abnormally")
-		}
-		for _, code := range []*int{e.Code, e.GuestCode} {
-			if code != nil && *code != 0 && *code != 2 {
-				return fmt.Errorf("probe exited with code %d", *code)
-			}
-		}
-		return nil
-	}
-	return errors.New("missing probe exit code")
-}
-
 type statusError int
 
 func (s statusError) Error() string { return fmt.Sprintf("Fly API returned HTTP %d", s) }
 
 func (c *Client) request(ctx context.Context, method, path string, input, output any) error {
-	return c.do(ctx, method, c.machinesURL+path, "Bearer "+c.token, input, output)
-}
-
-func (c *Client) do(ctx context.Context, method, endpoint, auth string, input, output any) error {
 	var body io.Reader
 	if input != nil {
 		data, err := json.Marshal(input)
@@ -208,11 +182,11 @@ func (c *Client) do(ctx context.Context, method, endpoint, auth string, input, o
 		}
 		body = bytes.NewReader(data)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, endpoint, body)
+	req, err := http.NewRequestWithContext(ctx, method, c.machinesURL+path, body)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", auth)
+	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("Content-Type", "application/json")
 	res, err := c.http.Do(req)
 	if err != nil {

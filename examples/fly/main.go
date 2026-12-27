@@ -1,4 +1,4 @@
-// Command fly runs htp's container in selected Fly regions.
+// Command fly runs single-use measurement workers in selected Fly regions.
 package main
 
 import (
@@ -56,7 +56,7 @@ func newCommand() *cobra.Command {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Short:         "Measure a URL from disposable Fly Machines or this computer",
-		Example:       "  go run ./examples/fly https://edede.com --regions all --dry-run\n  go run ./examples/fly https://edede.com --local --json\n  go run ./examples/fly https://edede.com --regions iad,fra,nrt --app my-probes --image registry.fly.io/my-probes:v1",
+		Example:       "  go run ./examples/fly https://edede.com --regions all --dry-run\n  go run ./examples/fly https://edede.com --local --json\n  go run ./examples/fly https://edede.com --regions iad,fra,nrt --app my-probes --image registry.fly.io/my-probes:worker-v1",
 		Args:          cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			p.Target = args[0]
@@ -130,7 +130,7 @@ func newCommand() *cobra.Command {
 	f := cmd.Flags()
 	f.StringVar(&locations, "regions", "all", "Comma-separated Fly codes or all (sjc,iad,lhr,fra,sin,nrt)")
 	f.StringVar(&app, "app", os.Getenv("HTP_FLY_APP"), "Dedicated probe app (HTP_FLY_APP)")
-	f.StringVar(&image, "image", os.Getenv("HTP_FLY_IMAGE"), "Trusted probe image (HTP_FLY_IMAGE)")
+	f.StringVar(&image, "image", os.Getenv("HTP_FLY_IMAGE"), "Trusted /htp-worker image (HTP_FLY_IMAGE)")
 	f.IntVar(&report.Parallel, "parallel", 3, "Maximum concurrent Machines")
 	f.BoolVar(&local, "local", false, "Run one local probe without Fly")
 	f.BoolVar(&report.DryRun, "dry-run", false, "Show the plan without network access")
