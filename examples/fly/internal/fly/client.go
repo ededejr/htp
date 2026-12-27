@@ -87,6 +87,23 @@ type probeIdentity struct {
 	name, marker string
 }
 
+type machineMetadata struct {
+	Probe machineField[string] `json:"htp_probe"`
+}
+
+type machineConfig struct{ Metadata machineField[machineMetadata] }
+
+type machineReply struct {
+	ID, Name, Region machineField[string]
+	PrivateIP        machineField[string] `json:"private_ip"`
+	Config           machineField[machineConfig]
+}
+
+func (identity probeIdentity) matches(m machineReply) bool {
+	return validName.MatchString(m.ID.value) && m.Name.value == identity.name &&
+		m.Config.value.Metadata.value.Probe.value == identity.marker
+}
+
 // Run starts the probe itself as the main process. Check placement before
 // sending requests and let Fly destroy the Machine even if we disconnect.
 func (c *Client) Run(ctx context.Context, region string, p probe.Plan) (batch probe.Batch, err error) {
@@ -128,16 +145,13 @@ func (c *Client) Run(ctx context.Context, region string, p probe.Plan) (batch pr
 			"restart":      map[string]string{"policy": "no"},
 		},
 	}
-	var machine struct {
-		ID, Name, Region machineField[string]
-		PrivateIP        machineField[string] `json:"private_ip"`
-	}
+	var machine machineReply
 	if err := ctx.Err(); err != nil {
 		return batch, err
 	}
 	err = c.request(ctx, http.MethodPost, "", create, &machine)
 	id := machine.ID.value
-	if err == nil && (machine.Name.value != identity.name || !validName.MatchString(id)) {
+	if err == nil && !identity.matches(machine) {
 		err = errors.New("missing or ambiguous Machine identity")
 	}
 	if err != nil {
@@ -221,26 +235,17 @@ func (c *Client) destroy(identity probeIdentity, id string) error {
 // Filter the unpaginated list and independently verify the returned marker.
 // Retry only an absent record while creation becomes visible.
 func (c *Client) findMachine(ctx context.Context, identity probeIdentity) (string, error) {
-	type metadata struct {
-		Probe machineField[string] `json:"htp_probe"`
-	}
-	type config struct{ Metadata machineField[metadata] }
 	path := "?metadata.htp_probe=" + identity.marker
 	for attempt := 0; ; attempt++ {
-		var machines []struct {
-			ID, Name machineField[string]
-			Config   machineField[config]
-		}
+		var machines []machineReply
 		if err := c.request(ctx, http.MethodGet, path, nil, &machines); err != nil {
 			return "", fmt.Errorf("list Fly Machines: %w", err)
 		}
 		if len(machines) > 0 {
-			m := machines[0]
-			if len(machines) != 1 || !validName.MatchString(m.ID.value) ||
-				m.Name.value != identity.name || m.Config.value.Metadata.value.Probe.value != identity.marker {
+			if len(machines) != 1 || !identity.matches(machines[0]) {
 				return "", errors.New("cannot verify a unique Fly Machine for this probe")
 			}
-			return m.ID.value, nil
+			return machines[0].ID.value, nil
 		}
 		if attempt == 4 {
 			return "", errors.New("probe missing from Fly Machine list")
