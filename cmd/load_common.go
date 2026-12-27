@@ -66,24 +66,26 @@ func (opts loadCmdFlags) plan(cmd *cobra.Command, target string) (lib.LoadPlan, 
 
 // Run settings exclude user-supplied headers, payloads and URLs.
 type runSettings struct {
-	Method      string          `json:"method"`
-	Measure     lib.MeasureMode `json:"measure"`
-	Protocol    string          `json:"protocol"`
-	Compression bool            `json:"compression"`
-	Fresh       bool            `json:"fresh"`
-	Tagged      bool            `json:"tagged"`
-	Timeout     time.Duration   `json:"timeoutNs"`
-	Requests    int             `json:"requestLimit"`
-	Duration    time.Duration   `json:"durationLimitNs"`
-	Warmup      int             `json:"warmup"`
-	Rate        float64         `json:"rate"`
+	Method       string          `json:"method"`
+	Measure      lib.MeasureMode `json:"measure"`
+	Protocol     string          `json:"protocol"`
+	Compression  bool            `json:"compression"`
+	Fresh        bool            `json:"fresh"`
+	MaxIdleConns int             `json:"maxIdleConns,omitempty"`
+	Tagged       bool            `json:"tagged"`
+	Timeout      time.Duration   `json:"timeoutNs"`
+	Requests     int             `json:"requestLimit"`
+	Duration     time.Duration   `json:"durationLimitNs"`
+	Warmup       int             `json:"warmup"`
+	Rate         float64         `json:"rate"`
 }
 
 func settings(plan lib.LoadPlan) runSettings {
 	return runSettings{
 		Method: plan.Options.Method, Measure: plan.Measure, Protocol: plan.Options.Protocol,
 		Compression: plan.Options.Compression, Fresh: plan.Options.Fresh, Tagged: plan.Options.TagParam != "",
-		Timeout: plan.Options.Timeout, Requests: plan.Requests, Duration: plan.Duration, Warmup: plan.Warmup, Rate: plan.Rate,
+		MaxIdleConns: plan.Options.MaxIdleConns,
+		Timeout:      plan.Options.Timeout, Requests: plan.Requests, Duration: plan.Duration, Warmup: plan.Warmup, Rate: plan.Rate,
 	}
 }
 

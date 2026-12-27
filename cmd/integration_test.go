@@ -172,6 +172,8 @@ func TestRejectInvalidPlansBeforeSendingWrites(t *testing.T) {
 		{server.URL, "--count", "0"},
 		{server.URL, "--duration", "0s"},
 		{"bench", server.URL, "-n", "0", "-d", "10ms", "-c", "1", "--rate", "1"},
+		{server.URL, "--max-idle-conns", "-1"},
+		{"bench", server.URL, "-n", "1", "--fresh", "--max-idle-conns", "2"},
 		{"loadtest", server.URL, "-n", "1", "--duration", "0s"},
 		{"compare", server.URL, server.URL + "?bad=%zz", "--tag-param", "seq", "--warmup", "1", "-n", "2"},
 		{"compare", server.URL, "http://127.0.0.1:65536", "--rounds", "2", "--warmup", "1", "-n", "2"},
@@ -211,6 +213,56 @@ func TestTraceDoesNotEchoPrivateResponseText(t *testing.T) {
 		out, stderr, err := invoke(server.URL+"?private", flag)
 		if !errors.Is(err, errMeasurements) || !strings.Contains(out, "200") || !strings.Contains(out, "body") || strings.Contains(out+stderr, "private") {
 			t.Errorf("%s: %q %q %v", flag, out, stderr, err)
+		}
+	}
+}
+
+func TestRedirectIdlePool(t *testing.T) {
+	var mu sync.Mutex
+	var peers map[string]bool
+	record := func(r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		peers[r.Host+" "+r.RemoteAddr] = true
+	}
+	last := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		record(r)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer last.Close()
+	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		record(r)
+		http.Redirect(w, r, last.URL, http.StatusFound)
+	}))
+	defer first.Close()
+
+	for _, tc := range []struct {
+		flags                  []string
+		sockets, reused, limit int
+	}{
+		{nil, 6, 0, 0},
+		{[]string{"--max-idle-conns", "2"}, 2, 2, 2},
+		{[]string{"--fresh"}, 6, 0, 0},
+	} {
+		mu.Lock()
+		peers = make(map[string]bool)
+		mu.Unlock()
+		args := []string{"bench", first.URL, "-c", "1", "--warmup", "1", "-n", "2", "--json"}
+		out, _, err := invoke(append(args, tc.flags...)...)
+		var result struct {
+			lib.LoadSummary
+			Settings struct {
+				Limit int `json:"maxIdleConns"`
+			}
+		}
+		if err != nil || json.Unmarshal([]byte(out), &result) != nil {
+			t.Fatalf("%v: %s, %v", tc.flags, out, err)
+		}
+		mu.Lock()
+		sockets := len(peers)
+		mu.Unlock()
+		if sockets != tc.sockets || result.Successes != 2 || result.Reused != tc.reused || result.Settings.Limit != tc.limit {
+			t.Errorf("%v: got %d sockets and %s", tc.flags, sockets, out)
 		}
 	}
 }

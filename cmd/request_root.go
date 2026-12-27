@@ -18,6 +18,7 @@ import (
 
 type requestOptions struct {
 	Count                            int
+	MaxIdleConns                     int
 	Duration, Interval, Timeout      time.Duration
 	Method, Data, Protocol, TagParam string
 	Headers                          []string
@@ -44,6 +45,7 @@ func addRequestFlags(cmd *cobra.Command, opts *requestOptions, direct bool) {
 	f.DurationVar(&opts.Timeout, "timeout", 10*time.Second, "Per-request deadline including redirects, download and body output")
 	f.StringVar(&opts.Protocol, "protocol", "auto", "HTTP protocol: auto, http/1.1 or h2")
 	f.BoolVar(&opts.Fresh, "fresh", false, "Open a new connection per request")
+	f.IntVar(&opts.MaxIdleConns, "max-idle-conns", 0, "HTTP/1.1 idle connection limit across hosts per transport (0 uses concurrency)")
 	f.BoolVar(&opts.Compression, "compression", false, "Enable transparent gzip compression")
 	f.StringVar(&opts.TagParam, "tag-param", "", "Append a sequence number under this query key (changes cache keys)")
 	f.BoolVar(&opts.JSON, "json", false, "Emit JSON (one object per request for direct requests)")
@@ -97,7 +99,8 @@ func buildRequestConfig(target string, opts requestOptions) (requestConfig, erro
 		RequestOptions: lib.RequestOptions{
 			Method: method, Headers: headers, Body: opts.Data, Timeout: opts.Timeout,
 			Fresh: opts.Fresh, Protocol: opts.Protocol, Compression: opts.Compression,
-			TagParam: opts.TagParam,
+			MaxIdleConns: opts.MaxIdleConns,
+			TagParam:     opts.TagParam,
 		},
 		Target: target, Count: opts.Count, Duration: opts.Duration,
 		Interval: opts.Interval, Trace: opts.Trace, JSON: opts.JSON,
