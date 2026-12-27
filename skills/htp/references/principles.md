@@ -34,7 +34,7 @@ successes, JSON latency is null. Missing data must never look like a fast run.
   Keep diagnostics on stderr. Preserve zero-valued fields that consumers
   distinguish from missing data.
 - The [CLI](../../../cmd/root.go) exits 0 on success, 1 for setup or execution
-  errors, 2 for a report with failures or no successes, and 130 on cancellation.
+  errors, 2 for a report with failures or no successes, 3 when the optional output cap is exceeded, and 130 on cancellation.
   Read usable stdout even on exit 2. Check exit codes with the compiled binary
   because `go run` wraps a nonzero exit.
 - Use local fixtures for validation. Live probes require an authorized target

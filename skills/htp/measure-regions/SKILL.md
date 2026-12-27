@@ -28,8 +28,9 @@ A normal container measures from its own host.
 1. `Plan.Run` passes a bounded plan to the Fly client, which sends it
    as JSON in `HTP_PLAN` only for the original single-URL form. Use the
    authenticated `PUT /plan` for commands. A repeated upload
-   must never rerun a command. Local and remote runs
-   share `Plan.MeasureJSON` and the 2 MiB batch limit.
+   must never rerun a command. The worker runs `htp` from `PATH`
+   via `Plan.Exec`. Local runs use `Plan.MeasureJSON` in process. Both paths
+   share the command arguments and the 2 MiB batch limit.
 2. The [Fly client](../../../examples/fly/internal/fly/client.go) checks
    placement and opens a [private proxy](../../../examples/fly/internal/fly/proxy.go)
    before launch. Keep the local Unix socket private. The

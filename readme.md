@@ -78,7 +78,8 @@ attempt. Count failures separately. Group the
 [successful samples](docs/reference.md#read-a-trace) by `reused` before
 comparing regions.
 
-The [Fly example](examples/fly/README.md) uses a separate worker image.
+The [Fly example](examples/fly/README.md) builds its own image with
+`htp` on `PATH`. You can skip the Docker steps above.
 It starts a worker per region, collects results over a private network
 and removes the workers. Put any htp request, `bench`, `loadtest` or `compare`
 command after `--`. Each region runs the full command. This previews 20

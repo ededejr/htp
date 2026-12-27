@@ -145,6 +145,9 @@ func (p Plan) Validate() error {
 	if p.Private() {
 		return p.validatePrivate()
 	}
+	if len(p.Target) >= 128<<10 {
+		return errors.New("target must be shorter than 128 KiB")
+	}
 	u, err := url.Parse(p.Target)
 	if err != nil || u.User != nil || u.Fragment != "" {
 		return errors.New("use an HTTP(S) URL without credentials or fragments")
@@ -170,52 +173,6 @@ func (p Plan) Measure(ctx context.Context, region string) (Batch, error) {
 		return Batch{}, err
 	}
 	return p.Decode(data, region)
-}
-
-// MeasureJSON runs one plan. Encode each sample immediately so a
-// target cannot fill the worker's memory with large headers across attempts.
-func (p Plan) MeasureJSON(ctx context.Context) ([]byte, error) {
-	if err := p.Validate(); err != nil {
-		return nil, err
-	}
-	if p.Private() {
-		ctxWithLimit, cancel := context.WithTimeout(ctx, p.Budget())
-		defer cancel()
-		return p.runCommand(ctxWithLimit)
-	}
-	client, err := lib.NewClient(p.Target, lib.RequestOptions{
-		Protocol: p.Protocol, Timeout: p.Timeout, Fresh: p.Fresh, Compression: p.Compression,
-	}, 1)
-	if err != nil {
-		return nil, err
-	}
-	defer client.Close()
-	var data bytes.Buffer
-	enc := json.NewEncoder(&data)
-	for i := 0; i < p.Count; i++ {
-		if i > 0 && p.Interval > 0 {
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-time.After(p.Interval):
-			}
-		}
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		sample := client.Do(ctx, i+1, nil)
-		sample.Headers = nil
-		if err := checkSampleSize(sample, MaxResultBytes-data.Len()); err != nil {
-			return nil, err
-		}
-		if err := enc.Encode(sample); err != nil {
-			return nil, err
-		}
-		if data.Len() > MaxResultBytes {
-			return nil, ErrResultsTooLarge
-		}
-	}
-	return data.Bytes(), ctx.Err()
 }
 
 // Runner verifies placement and validates the batch before acknowledging it.
@@ -294,13 +251,4 @@ func (b Batch) Result(requested string) Result {
 	r.New = timings(fresh)
 	r.Reused = timings(reused)
 	return r
-}
-
-// JSON escaping can expand a single response header several times over.
-// Reject records that cannot fit before the encoder allocates its buffer.
-func checkSampleSize(s lib.Sample, remaining int) error {
-	if len(s.URL)+len(s.CFRay)+len(s.CacheStatus)+len(s.ErrorDetail) > remaining {
-		return ErrResultsTooLarge
-	}
-	return nil
 }

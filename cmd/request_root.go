@@ -171,14 +171,7 @@ func runRequestConfig(ctx context.Context, out io.Writer, cfg requestConfig) err
 		failed = failed || !sample.OK()
 		switch {
 		case cfg.JSON:
-			// A bounded output may know that an unescaped record is already too
-			// large. Let it reject the sample before encoding a full copy.
-			if bounded, ok := out.(interface{ CheckSample(lib.Sample) error }); ok {
-				if err := bounded.CheckSample(sample); err != nil {
-					return err
-				}
-			}
-			err = enc.Encode(sample)
+			err = encodeSample(out, enc, sample)
 		case cfg.Trace || repeat || sample.Error != "":
 			_, err = fmt.Fprintln(out, formatSample(n, sample, cfg.Trace))
 		}
@@ -247,4 +240,13 @@ func printHeaders(out io.Writer, h http.Header) error {
 		}
 	}
 	return nil
+}
+
+func encodeSample(out io.Writer, enc *json.Encoder, sample lib.Sample) error {
+	if bounded, ok := out.(limitedWriter); ok {
+		if err := bounded.checkSample(sample); err != nil {
+			return err
+		}
+	}
+	return enc.Encode(sample)
 }

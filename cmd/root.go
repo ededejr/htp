@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 
 	"github.com/spf13/cobra"
@@ -67,9 +68,24 @@ func newRootCommand(preview *Measurement) *cobra.Command {
 // Execute runs htp. Exit 2 preserves usable reports containing failed requests.
 func Execute() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	err := newRootCommand(nil).ExecuteContext(ctx)
+	root := newRootCommand(nil)
+	var limit *OutputLimit
+	if raw, ok := os.LookupEnv("HTP_MAX_OUTPUT_BYTES"); ok {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 {
+			fmt.Fprintln(os.Stderr, "htp: HTP_MAX_OUTPUT_BYTES must be positive")
+			stop()
+			os.Exit(1)
+		}
+		limit = LimitOutput(n, stop)
+		root.SetOut(limit.Writer(os.Stdout))
+		root.SetErr(limit.Writer(os.Stderr))
+	}
+	err := root.ExecuteContext(ctx)
 	stop()
 	switch {
+	case limit != nil && limit.Exceeded():
+		os.Exit(ExitOutputLimit)
 	case err == nil:
 		return
 	case errors.Is(err, errMeasurements):
@@ -77,7 +93,10 @@ func Execute() {
 	case errors.Is(err, context.Canceled):
 		os.Exit(130)
 	default:
-		fmt.Fprintln(os.Stderr, "htp:", err)
+		fmt.Fprintln(root.ErrOrStderr(), "htp:", err)
+		if limit != nil && limit.Exceeded() {
+			os.Exit(ExitOutputLimit)
+		}
 		os.Exit(1)
 	}
 }

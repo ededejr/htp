@@ -166,6 +166,8 @@ func TestRejectImpossibleCommandSchedules(t *testing.T) {
 		{"loadtest", target, "--rate", "1"},
 		{target, "--data", strings.Repeat("x", MaxPlanBytes)},
 		{target, "--data", "\xff"},
+		{target, "--data", "a\x00b"},
+		{target, "--data", strings.Repeat("a", 128<<10)},
 	} {
 		if err := (Plan{Args: args}).Validate(); err == nil {
 			t.Fatal("accepted an invalid command schedule or payload")

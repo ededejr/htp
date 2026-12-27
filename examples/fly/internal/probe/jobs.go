@@ -5,12 +5,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"math"
+	"os/exec"
+	"strconv"
+	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/ededejr/htp/cmd"
-	"github.com/ededejr/htp/lib"
 )
 
 const (
@@ -41,6 +44,10 @@ func (p Plan) validatePrivate() error {
 		return errors.New("place htp flags after --")
 	}
 	for _, arg := range p.Args {
+		// Linux limits a single argument to 32 pages, including the NUL.
+		if len(arg) >= 128<<10 || strings.IndexByte(arg, 0) >= 0 {
+			return errors.New("htp arguments must be shorter than 128 KiB and contain no NUL bytes")
+		}
 		if !utf8.ValidString(arg) {
 			return errors.New("htp arguments must be valid UTF-8")
 		}
@@ -84,41 +91,78 @@ type CommandResult struct {
 	Stderr   []byte `json:"stderr"`
 }
 
-type commandWriter struct {
-	buf       *bytes.Buffer
-	remaining *int
-	cancel    context.CancelFunc
+// MeasureJSON uses the local CLI implementation so --local needs no installation.
+func (p Plan) MeasureJSON(ctx context.Context) ([]byte, error) {
+	return p.run(ctx, cmd.RunMeasurement)
 }
 
-func (w commandWriter) CheckSample(s lib.Sample) error {
-	return checkSampleSize(s, *w.remaining)
+// Exec runs the installed CLI once. The plan can supply arguments, never
+// an executable, shell fragment or environment.
+func (p Plan) Exec(ctx context.Context) ([]byte, error) {
+	return p.run(ctx, func(ctx context.Context, args []string, out, diag io.Writer) (bool, error) {
+		child := exec.CommandContext(ctx, "htp", args...)
+		child.Stdout = out
+		child.Stderr = diag
+		child.Env = []string{"HTP_MAX_OUTPUT_BYTES=" + strconv.Itoa(p.outputLimit())}
+		err := child.Run()
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			switch exit.ExitCode() {
+			case 2:
+				return true, nil
+			case cmd.ExitOutputLimit:
+				return false, ErrResultsTooLarge
+			}
+		}
+		return false, err
+	})
 }
 
-func (w commandWriter) Write(data []byte) (int, error) {
-	if len(data) > *w.remaining {
-		*w.remaining = -1
-		w.cancel()
-		return 0, ErrResultsTooLarge
+func (p Plan) outputLimit() int {
+	if len(p.Args) > 0 {
+		// Reserve room for the envelope, base64 padding and expansion.
+		return (MaxResultBytes - 64) / 4 * 3
 	}
-	*w.remaining -= len(data)
-	return w.buf.Write(data)
+	return MaxResultBytes
 }
 
-func (p Plan) runCommand(ctx context.Context) ([]byte, error) {
-	// []byte uses base64 on the wire. Reserve space for padding and the envelope.
-	remaining := (MaxResultBytes - 64) / 4 * 3
-	out, diag := bytes.NewBuffer([]byte{}), bytes.NewBuffer([]byte{})
+func (p Plan) arguments() []string {
+	if len(p.Args) > 0 {
+		return p.Args
+	}
+	return []string{p.Target, "--count", strconv.Itoa(p.Count), "--interval", p.Interval.String(),
+		"--timeout", p.Timeout.String(), "--protocol", p.Protocol, "--fresh=" + strconv.FormatBool(p.Fresh),
+		"--compression=" + strconv.FormatBool(p.Compression), "--json"}
+}
+
+func (p Plan) run(ctx context.Context, run func(context.Context, []string, io.Writer, io.Writer) (bool, error)) ([]byte, error) {
+	if err := p.Validate(); err != nil {
+		return nil, err
+	}
+	if p.Private() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, p.Budget())
+		defer cancel()
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	failed, err := cmd.RunMeasurement(ctx, p.Args, commandWriter{out, &remaining, cancel}, commandWriter{diag, &remaining, cancel})
-	if remaining < 0 || errors.Is(err, ErrResultsTooLarge) {
+	limit := cmd.LimitOutput(p.outputLimit(), cancel)
+	out, diag := bytes.NewBuffer([]byte{}), bytes.NewBuffer([]byte{})
+	failed, err := run(ctx, p.arguments(), limit.Writer(out), limit.Writer(diag))
+	if limit.Exceeded() || errors.Is(err, ErrResultsTooLarge) {
 		return nil, ErrResultsTooLarge
 	}
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
+	if errors.Is(err, exec.ErrNotFound) {
+		return nil, errors.New("htp is missing from PATH")
+	}
 	if err != nil {
 		return nil, errors.New("htp command failed")
+	}
+	if len(p.Args) == 0 {
+		return out.Bytes(), nil
 	}
 	result := CommandResult{Stdout: out.Bytes(), Stderr: diag.Bytes()}
 	if failed {

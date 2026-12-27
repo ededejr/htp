@@ -11,6 +11,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -67,7 +69,108 @@ func TestRejectConfigurationBeforeMeasurement(t *testing.T) {
 	}
 }
 
+func installHTP(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	if out, err := exec.Command("go", "build", "-o", filepath.Join(dir, "htp"), "../../..").CombinedOutput(); err != nil {
+		t.Fatalf("build htp: %v\n%s", err, out)
+	}
+	t.Setenv("PATH", dir)
+}
+
+func TestMissingCLIStopsBeforeSending(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("unexpected request without htp") }))
+	defer target.Close()
+	t.Setenv("PATH", t.TempDir())
+	for _, p := range []probe.Plan{
+		{Target: target.URL, Count: 1, Protocol: "auto", Timeout: time.Second},
+		{Args: []string{target.URL, "-d", "private"}},
+	} {
+		if got, err := measure(t.Context(), p); err == nil || got != nil || strings.Contains(err.Error(), "private") {
+			t.Errorf("missing CLI: %v", err)
+		}
+	}
+}
+
+func TestInstalledCommands(t *testing.T) {
+	installHTP(t)
+	const payload = "a b & $HOME; *"
+	var writes atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "POST" {
+			writes.Add(1)
+			b, err := io.ReadAll(r.Body)
+			if err != nil || string(b) != payload {
+				t.Error("changed request body")
+			}
+			w.WriteHeader(http.StatusConflict)
+			w.Write([]byte{0, 255})
+		}
+	}))
+	defer target.Close()
+	for _, args := range [][]string{
+		{target.URL, "-d", payload},
+		{"bench", target.URL, "-v", "--json", "-n", "2"},
+		{"loadtest", target.URL, "--json", "-n", "2"},
+		{"compare", target.URL, target.URL, "--json", "-n", "1"},
+	} {
+		p := probe.Plan{Args: args}
+		data, err := p.Exec(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := p.Decode(data, "iad")
+		if err != nil {
+			t.Fatal(err)
+		}
+		result := b.Command
+		if args[0] == target.URL {
+			if result.ExitCode != 2 || !bytes.HasSuffix(result.Stdout, []byte{0, 255}) || writes.Load() != 1 {
+				t.Fatal("lost failed POST result")
+			}
+		} else if result.ExitCode != 0 || !json.Valid(result.Stdout) || (args[0] == "bench") != (len(result.Stderr) > 0) {
+			t.Errorf("invalid %s output", args[0])
+		}
+	}
+}
+
+func TestCancelInstalledCommand(t *testing.T) {
+	installHTP(t)
+	started, stopped := make(chan struct{}), make(chan struct{})
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-r.Context().Done()
+		close(stopped)
+	}))
+	defer target.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { _, err := (probe.Plan{Args: []string{target.URL}}).Exec(ctx); done <- err }()
+	timeout := time.After(5 * time.Second)
+	select {
+	case <-started:
+	case <-timeout:
+		t.Fatal("request did not start")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("got %v", err)
+		}
+	case <-timeout:
+		t.Fatal("worker did not reap htp")
+	}
+	select {
+	case <-stopped:
+	case <-timeout:
+		t.Fatal("request still active")
+	}
+}
+
 func TestPrivateResults(t *testing.T) {
+	installHTP(t)
 	t.Run("complete", func(t *testing.T) { testResults(t, false) })
 	t.Run("too large", func(t *testing.T) { testResults(t, true) })
 }
@@ -122,6 +225,7 @@ func startWorker(t *testing.T, ctx context.Context, attempts *atomic.Int32, befo
 }
 
 func TestPrivatePlanRunsOnce(t *testing.T) {
+	installHTP(t)
 	var attempts atomic.Int32
 	started, release := make(chan struct{}), make(chan struct{})
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

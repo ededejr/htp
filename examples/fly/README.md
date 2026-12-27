@@ -5,9 +5,12 @@ on your computer. Each region gets one disposable [worker](worker/main.go)
 that runs the same htp command and returns its output over Fly’s
 [private network](https://fly.io/docs/networking/private-networking/).
 
-Use the [worker image](Dockerfile) and controller from the same checkout.
-The ordinary [htp image](../../Dockerfile) remains a standalone CLI. It
-writes to stdout and has no results endpoint.
+Build the [worker](Dockerfile) and controller from the same checkout.
+The worker build installs the CLI at `/usr/local/bin/htp` and puts it on
+`PATH`. You can skip building the [standalone image](../../Dockerfile).
+The worker starts `htp` once per plan, passes arguments directly and
+collects stdout, stderr and the exit code. `--local` runs the same command
+in the controller, so you don’t need to install anything besides Go to try it.
 
 ### preview the regional run
 
@@ -64,7 +67,8 @@ go run ./examples/fly --json --regions iad,lhr -- bench https://example.org/ -n 
 ```
 
 Commands after `--` have a 256 KiB encoded plan
-limit and a 15-minute execution deadline. Leave room for slow responses.
+limit and a 15-minute execution deadline. Each argument must be valid UTF-8,
+shorter than 128 KiB and free of NUL bytes. Leave room for slow responses.
 If the deadline or output limit is reached, earlier requests may already
 have run even when the region has no usable report.
 
@@ -77,8 +81,8 @@ flyctl 0.4.59 on macOS. Run `fly auth login` first.
 Use a dedicated app with no secrets, services or public IPs. Machines
 inherit app secrets. Use a trusted image. The original single-URL form
 puts its URL in Machine configuration. Use a public URL without credentials
-or sensitive query parameters. Command arguments can be visible in local
-shell history and process listings. Results can contain query strings,
+or sensitive query parameters. Command arguments can be visible in shell
+history and in process listings on your machine and the worker. Results can contain query strings,
 response headers and bodies. Treat them as private. Builds and Machines can incur
 [Fly charges](https://fly.io/docs/about/pricing/).
 
