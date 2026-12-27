@@ -137,7 +137,7 @@ func TestOneShotRun(t *testing.T) {
 				!slices.Equal(cfg.Init.Exec, []string{"/htp-worker"}) {
 				t.Errorf("unexpected Machine request: %+v", create)
 			}
-			fmt.Fprint(w, `{"id":"abc","region":"yyz","private_ip":"fdaa:0:1::2"}`)
+			fmt.Fprint(w, `{"id":"abc","metadata":{"id":"other"},"region":"yyz","private_ip":"fdaa:0:1::2"}`)
 		case "GET /abc/wait":
 			state := r.URL.Query().Get("state")
 			calls[len(calls)-1] += " " + state
@@ -167,9 +167,61 @@ func TestOneShotRun(t *testing.T) {
 	}
 }
 
+func TestRejectAmbiguousMachineID(t *testing.T) {
+	for _, fields := range []string{
+		`"id":"abc","id":"def"`, `"id":"abc","ID":"def"`,
+		`"id":"abc","\u0069d":"abc"`, `"id":"abc","id":null`,
+	} {
+		t.Run(fields, func(t *testing.T) {
+			client := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != "POST" || r.URL.Path != machines {
+					t.Errorf("acted on ambiguous ID: %s %s", r.Method, r.URL.Path)
+					http.Error(w, "", 400)
+					return
+				}
+				fmt.Fprintf(w, `{%s,"region":"iad"}`, fields)
+			})
+			_, err := client.Run(t.Context(), "yyz", testPlan)
+			if err == nil || !strings.Contains(err.Error(), "check the app") {
+				t.Fatalf("expected manual cleanup warning, got %v", err)
+			}
+		})
+	}
+}
+
+func TestPrivateCreateErrors(t *testing.T) {
+	for _, name := range []string{"redirect", "trailer"} {
+		t.Run(name, func(t *testing.T) {
+			client := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+				if name == "redirect" {
+					w.Header().Set("Location", "https://%zz/test-secret")
+					w.WriteHeader(302)
+					return
+				}
+				conn, rw, err := http.NewResponseController(w).Hijack()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer conn.Close()
+				fmt.Fprint(rw, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\ntest-secret\r\n\r\n")
+				rw.Flush()
+			})
+			rows, err := testPlan.Run(t.Context(), client, []string{"yyz"}, 1)
+			if err != nil || len(rows) != 1 || !strings.Contains(rows[0].Error, "create Fly Machine") || strings.Contains(rows[0].Error, "test-secret") {
+				t.Fatalf("expected a safe creation failure, got %+v, %v", rows, err)
+			}
+		})
+	}
+}
+
 func TestRunCleanup(t *testing.T) {
 	for _, tc := range []struct{ name, region, wantError string }{
 		{"wrong placement", "iad", "iad"},
+		{"invalid placement", "test-secret", "invalid region"},
+		{"duplicate placement", "yyz", "invalid region"},
+		{"conflicting destruction", "yyz", "destroyed"},
+		{"malformed redirect after ACK", "yyz", "destroyed"},
 		{"public address", "yyz", "private Fly"},
 		{"cancel before launch", "yyz", "context canceled"},
 		{"cancel after ACK", "yyz", "context canceled"},
@@ -193,14 +245,29 @@ func TestRunCleanup(t *testing.T) {
 			client := testClient(t, func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case machines:
+					if tc.name == "duplicate placement" {
+						fmt.Fprint(w, `{"id":"def","region":"iad","region":"yyz","private_ip":"fdaa:0:1::2"}`)
+						return
+					}
 					if tc.name == "public address" {
 						fmt.Fprint(w, `{"id":"def","region":"yyz","private_ip":"2606:4700::1"}`)
 						return
 					}
 					fmt.Fprintf(w, `{"id":"def","region":%q,"private_ip":"fdaa:0:1::2"}`, tc.region)
 				case machines + "/def/wait":
-					if tc.region != "yyz" {
+					if tc.region != "yyz" || tc.name == "duplicate placement" {
 						t.Error("should have rejected placement")
+					}
+					if r.URL.Query().Get("state") == "destroyed" {
+						switch tc.name {
+						case "conflicting destruction":
+							fmt.Fprint(w, `{"ok":true,"state":"started","state":"destroyed"}`)
+							return
+						case "malformed redirect after ACK":
+							w.Header().Set("Location", "https://%zz/test-secret")
+							w.WriteHeader(302)
+							return
+						}
 					}
 					if tc.name == "cancel before launch" || r.URL.Query().Get("state") == "destroyed" {
 						cancel()
@@ -224,12 +291,15 @@ func TestRunCleanup(t *testing.T) {
 				}
 			})
 			batch, err := client.Run(ctx, "yyz", testPlan)
-			if tc.name == "failed ACK" || tc.name == "cancel after ACK" {
+			switch tc.name {
+			case "failed ACK", "cancel after ACK", "conflicting destruction", "malformed redirect after ACK":
 				if len(batch.Samples) != 2 || batch.Samples[1].Status != 503 {
 					t.Fatal("lost validated results after delivery")
 				}
-			} else if len(batch.Samples) != 0 {
-				t.Fatal("accepted unverified results")
+			default:
+				if len(batch.Samples) != 0 {
+					t.Fatal("accepted unverified results")
+				}
 			}
 			if tc.name == "redirect" {
 				calls, readErr := os.ReadFile(os.Getenv("HTP_FAKE_PROXY_LOG"))
