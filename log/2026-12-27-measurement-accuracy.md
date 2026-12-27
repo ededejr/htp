@@ -23,6 +23,8 @@
   admission and report possible starts and the longest gap. Comparisons
   combine runs without counting the pause between them.
 - Updated the CLI help and readme and added client, scheduler and CLI tests.
+- Mark the selected proxy route even on setup failure. Omit ambiguous
+  timings when a strict HTTP/2 tunnel fails before acquiring a connection.
 
 ### Verification
 - Reproduced all three failures on the original implementation. The focused
@@ -32,3 +34,5 @@
   and a 350 ms gap. A separate test simulated HTTP/2 dial ownership.
 - `go test -race -count=1 ./...` and `go vet ./...` passed on Go 1.26.12 and
   1.27.5. Checked direct and bench help. All servers were local.
+- Reproduced the misleading tunnel timings on failed negotiation. The
+  strict proxy regression passed five runs with the race detector.
