@@ -24,8 +24,10 @@ go run ./examples/fly https://edede.com/ --local --fresh -n 3 --json
 ## Prepare Fly once
 
 Use a dedicated app with no secrets and a trusted image built from this checkout.
-Machines inherit the app's secrets. The URL is passed to Fly via an argument
-vector, so use a public URL without tokens. The regional runner only sends GETs.
+Machines inherit the app's secrets. Fly stores the command and the JSON
+output in logs, including URLs and response metadata. Use public URLs
+without credentials or sensitive query parameters. The regional runner
+only sends GETs.
 The build and Machines may incur [Fly charges](https://docs.fly.io/about/pricing).
 
 After signing in with `fly auth login`, choose a unique app name. Build and
@@ -78,15 +80,25 @@ fly machine list -a "$HTP_FLY_APP"
 unset FLY_API_TOKEN
 ```
 
-The controller calls the [Machines API](https://docs.fly.io/machines/api/machines-resource).
-It checks the actual region, invokes `/htp URL --count N --json` inside each
-Machine and reads one JSON line per attempt. It keeps valid results when htp
-exits 2 and reports any placement or cleanup errors separately. The controller
-requests deletion even on cancellation. A four-minute `/bin/sleep` process
-and auto-destroy bound the lifetime of disconnected jobs. No public service
-or persistent volume is needed. Inspect any reported cleanup failure
-with `fly machine list -a "$HTP_FLY_APP"`. A remaining disposable probe can be
-removed with `fly machine destroy MACHINE_ID --force -a "$HTP_FLY_APP"`.
+Use the current controller with the `scratch` image. Older controllers
+expect a sleep utility that the image no longer includes.
+
+The controller uses the [Machines API](https://docs.fly.io/machines/api/machines-resource)
+to create a stopped Machine and check its region. It starts the ordinary
+`/htp URL --count N --json` command once. Fly removes the Machine when
+htp exits. No shell, public service or persistent volume is needed.
+
+After exit, the controller checks the exit event and reads the Machine's
+[Fly logs](https://docs.fly.io/monitoring/logs-api-options). Fly treats this
+log endpoint as internal. Delivery can lag or lose entries. The controller
+retries reads for up to 15 seconds without repeating GETs to the target.
+It accepts complete batches on exit 0 or 2. Missing or malformed samples
+produce a regional error and no timing summary for that region.
+
+On cancellation the controller requests forced deletion. If it loses the
+creation response or stops before launch, a stopped Machine can remain.
+Check `fly machine list -a "$HTP_FLY_APP"` after an interrupted run. Remove
+any leftover probe with `fly machine destroy MACHINE_ID --force -a "$HTP_FLY_APP"`.
 
 `all` is a fixed list of six [Fly regions](https://docs.fly.io/reference/regions)
 (`sjc,iad,lhr,fra,sin,nrt`). Use `--regions iad,fra,nrt` or other explicit

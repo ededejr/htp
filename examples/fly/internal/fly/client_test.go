@@ -10,6 +10,9 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/ededejr/htp/examples/fly/internal/probe"
 )
 
 const machines = "/v1/apps/htp-probes/machines"
@@ -26,134 +29,146 @@ func testClient(t *testing.T, handler http.HandlerFunc) *Client {
 		t.Fatal("unexpected Machines endpoint")
 	}
 	client.machinesURL = server.URL + machines
+	client.logsURL = server.URL + "/api/v1/apps/htp-probes/logs"
 	return client
 }
 
-func TestRun(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		exitCode int
-		stdout   string
-	}{
-		{"success", 0, "{\"status\":200}\n{\"status\":204}\n"},
-		{"failed measurement", 2, "{\"status\":200}\n{\"status\":503}\n"},
+var testPlan = probe.Plan{
+	Target: "https://example.invalid/?a=1&b=2", Count: 2, Protocol: "auto", Timeout: 5 * time.Second,
+}
+
+func TestOneShotRun(t *testing.T) {
+	var calls []string
+	client := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/apps/htp-probes/logs" {
+			calls = append(calls, "logs")
+			fmt.Fprint(w, fixturePage("",
+				fixtureRecord("one", "abc", "yyz", "app", earlyLine),
+				fixtureRecord("two", "abc", "yyz", "app", lateLine)))
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer FlyV1 test-secret" {
+			t.Error("missing Machines authorization")
+		}
+		endpoint := r.Method + " " + strings.TrimPrefix(r.URL.Path, machines)
+		calls = append(calls, endpoint)
+		switch endpoint {
+		case "POST ":
+			var create struct {
+				Region     string
+				SkipLaunch bool `json:"skip_launch"`
+				Config     struct {
+					Image       string
+					AutoDestroy bool `json:"auto_destroy"`
+					Restart     struct{ Policy string }
+					Services    []any
+					Init        struct{ Exec []string }
+				}
+			}
+			if err := json.NewDecoder(r.Body).Decode(&create); err != nil {
+				t.Error(err)
+			}
+			cfg := create.Config
+			if create.Region != "yyz" || !create.SkipLaunch || cfg.Image != "registry.fly.io/htp-probes:1" ||
+				!cfg.AutoDestroy || cfg.Restart.Policy != "no" || len(cfg.Services) != 0 ||
+				!reflect.DeepEqual(cfg.Init.Exec, testPlan.Command()) {
+				t.Errorf("unexpected Machine request: %+v", create)
+			}
+			fmt.Fprint(w, `{"id":"abc","region":"yyz","created_at":"2026-01-01T00:00:00Z"}`)
+		case "GET /abc/wait":
+			state := r.URL.Query().Get("state")
+			calls[len(calls)-1] += " " + state
+			if len(calls) == 4 { // Simulate a probe that outlasts a long poll.
+				w.WriteHeader(http.StatusRequestTimeout)
+				return
+			}
+			fmt.Fprintf(w, `{"ok":true,"state":%q}`, state)
+		case "POST /abc/start":
+			fmt.Fprint(w, `{}`)
+		case "GET /abc/events":
+			fmt.Fprint(w, `[{"type":"destroy"},{"type":"exit","request":{"exit_event":{"exit_code":2,"guest_exit_code":0,"signal":-1,"guest_signal":-1}}}]`)
+		default:
+			t.Errorf("unexpected request %s", endpoint)
+		}
+	})
+	rows, err := testPlan.Run(t.Context(), client, []string{"yyz"}, 1)
+	if err != nil || len(rows) != 1 || rows[0].Error != "" || rows[0].HTTPErrors != 1 || rows[0].Successful != 1 {
+		t.Fatalf("expected both measurements, got %+v, %v", rows, err)
+	}
+	want := []string{"POST ", "GET /abc/wait stopped", "POST /abc/start", "GET /abc/wait destroyed",
+		"GET /abc/wait destroyed", "GET /abc/events", "logs"}
+	if !reflect.DeepEqual(calls, want) {
+		t.Fatalf("unexpected Machine lifecycle: %v", calls)
+	}
+}
+
+func TestCheckExit(t *testing.T) {
+	for _, tc := range []struct{ name, event, wantError string }{
+		{"normal", `{"exit_event":{"exit_code":0,"guest_exit_code":0,"signal":-1}}`, ""},
+		{"monitor", `{"MonitorEvent":{"exit_event":{"exit_code":2}}}`, ""},
+		{"missing exit code", `{"exit_event":{}}`, "exit code"},
+		{"missing exit", `{}`, "exit code"},
+		{"guest failed", `{"exit_event":{"exit_code":0,"guest_exit_code":1}}`, "code 1"},
+		{"request failed", `{"exit_event":{"exit_code":1,"error":"test-secret"}}`, "code 1"},
+		{"killed", `{"exit_event":{"exit_code":0,"guest_signal":9}}`, "abnormally"},
+		{"oom", `{"exit_event":{"exit_code":0,"oom_killed":true}}`, "abnormally"},
+		{"canceled", `{"exit_event":{"exit_code":0,"requested_stop":true}}`, "abnormally"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cmd := []string{"/htp", "https://edede.com/?a=1&b=2", "--count", "2", "--json"}
-			var calls []string
 			client := testClient(t, func(w http.ResponseWriter, r *http.Request) {
-				if r.Header.Get("Authorization") != "Bearer FlyV1 test-secret" {
-					t.Error("missing Fly authorization")
-				}
-				calls = append(calls, r.Method+" "+r.URL.Path)
-				switch r.URL.Path {
-				case machines:
-					var create struct {
-						Region string
-						Config struct {
-							Image       string
-							AutoDestroy bool `json:"auto_destroy"`
-							Restart     struct{ Policy string }
-							Services    []any
-							Init        struct{ Exec []string }
-						}
-					}
-					if err := json.NewDecoder(r.Body).Decode(&create); err != nil {
-						t.Error(err)
-					}
-					cfg := create.Config
-					if create.Region != "yyz" || cfg.Image != "registry.fly.io/htp-probes:1" ||
-						!cfg.AutoDestroy || cfg.Restart.Policy != "no" || len(cfg.Services) != 0 ||
-						!reflect.DeepEqual(cfg.Init.Exec, []string{"/bin/sleep", "240"}) {
-						t.Errorf("unexpected Machine request: %+v", create)
-					}
-					fmt.Fprint(w, `{"id":"abc","region":"yyz","state":"starting"}`)
-				case machines + "/abc/wait":
-					if r.URL.Query().Get("state") != "started" {
-						t.Error("missing started state")
-					}
-					fmt.Fprint(w, `{"ok":true,"state":"started"}`)
-				case machines + "/abc/exec":
-					var exec struct {
-						Command []string
-						Cmd     string
-						Timeout int
-					}
-					if err := json.NewDecoder(r.Body).Decode(&exec); err != nil {
-						t.Error(err)
-					}
-					if !reflect.DeepEqual(exec.Command, cmd) || exec.Cmd != "" || exec.Timeout != 180 {
-						t.Errorf("unexpected exec request: %+v", exec)
-					}
-					fmt.Fprintf(w, `{"stdout":%q,"exit_code":%d,"exit_signal":0}`, tc.stdout, tc.exitCode)
-				case machines + "/abc":
-					if r.URL.Query().Get("force") != "true" {
-						t.Error("must force deletion of a running Machine")
-					}
-					fmt.Fprint(w, `{"ok":true}`)
-				default:
-					http.NotFound(w, r)
-				}
+				fmt.Fprintf(w, `[{"type":"exit","request":%s}]`, tc.event)
 			})
-
-			out, err := client.Run(context.Background(), "yyz", cmd)
-			if err != nil || string(out) != tc.stdout {
-				t.Fatalf("got %q, %v", out, err)
-			}
-			want := []string{"POST " + machines, "GET " + machines + "/abc/wait", "POST " + machines + "/abc/exec", "DELETE " + machines + "/abc"}
-			if !reflect.DeepEqual(calls, want) {
-				t.Errorf("unexpected Machine lifecycle: %v", calls)
+			err := client.checkExit(t.Context(), "/abc")
+			if (err == nil) != (tc.wantError == "") || (err != nil && (!strings.Contains(err.Error(), tc.wantError) || strings.Contains(err.Error(), "test-secret"))) {
+				t.Fatalf("got %v, want %q", err, tc.wantError)
 			}
 		})
 	}
 }
 
 func TestRunCleanup(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		region    string
-		exec      string
-		wantError string
-	}{
-		{"wrong placement", "iad", "", "iad"},
-		{"cancel during startup", "yyz", "", "context canceled"},
-		{"exit failure", "yyz", `{"exit_code":1,"stdout":"{}","stderr":"test-secret"}`, "code 1"},
-		{"no measurements", "yyz", `{"exit_code":2,"stdout":"\n"}`, "code 2"},
-		{"terminated", "yyz", `{"exit_signal":9,"exit_code":0}`, "signal 9"},
-		{"missing exit status", "yyz", `{"stdout":"{}"}`, "exit code"},
+	for _, tc := range []struct{ name, region, wantError string }{
+		{"wrong placement", "iad", "iad"},
+		{"invalid creation time", "yyz", "creation time"},
+		{"cancel before launch", "yyz", "context canceled"},
+		{"cancel after launch", "yyz", "context canceled"},
+		{"start failed", "yyz", "start probe"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(context.Background())
+			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			client := testClient(t, func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case machines:
-					fmt.Fprintf(w, `{"id":"def","region":%q}`, tc.region)
+					if tc.name == "invalid creation time" {
+						fmt.Fprint(w, `{"id":"def","region":"yyz","created_at":"test-secret"}`)
+						return
+					}
+					fmt.Fprintf(w, `{"id":"def","region":%q,"created_at":"2026-01-01T00:00:00Z"}`, tc.region)
 				case machines + "/def/wait":
-					if tc.exec == "" {
+					if tc.region != "yyz" {
+						t.Error("should have rejected placement")
+					}
+					if tc.name == "cancel before launch" || r.URL.Query().Get("state") == "destroyed" {
 						cancel()
 						return
 					}
-					fmt.Fprint(w, `{"ok":true,"state":"started"}`)
-				case machines + "/def/exec":
-					if tc.exec == "" {
-						t.Error("unexpected probe execution")
+					fmt.Fprint(w, `{"ok":true,"state":"stopped"}`)
+				case machines + "/def/start":
+					if tc.name == "start failed" {
+						http.Error(w, "test-secret", 412)
 					}
-					fmt.Fprint(w, tc.exec)
 				case machines + "/def":
-					if r.Method != http.MethodDelete {
-						t.Errorf("unexpected cleanup method %q", r.Method)
+					if r.Method != "DELETE" || r.URL.Query().Get("force") != "true" {
+						t.Error("expected forced removal")
 					}
-					http.Error(w, "test-secret", http.StatusConflict)
+					http.Error(w, "test-secret", 409)
 				default:
-					http.NotFound(w, r)
+					t.Error("unexpected request")
 				}
 			})
-
-			_, err := client.Run(ctx, "yyz", []string{"/htp", "https://edede.com/", "--count", "1", "--json"})
-			if err == nil || !strings.Contains(err.Error(), tc.wantError) ||
-				!strings.Contains(err.Error(), "def") || !strings.Contains(err.Error(), "409") ||
-				strings.Contains(err.Error(), "test-secret") {
+			_, err := client.Run(ctx, "yyz", testPlan)
+			if err == nil || !strings.Contains(err.Error(), tc.wantError) || !strings.Contains(err.Error(), "def") || !strings.Contains(err.Error(), "409") || strings.Contains(err.Error(), "test-secret") {
 				t.Fatalf("expected safe probe and cleanup errors, got %v", err)
 			}
 			if ctx.Err() != nil && !errors.Is(err, context.Canceled) {
