@@ -16,8 +16,8 @@ Read the [principles](../references/principles.md) and
   for the target with CGO disabled. New build inputs must pass both
   [.dockerignore](../../../.dockerignore) and the Dockerfile's explicit
   copy steps. Keep the runtime non-root with HTTPS trust roots, an `/htp`
-  entrypoint and help by default. The Fly example also executes `/bin/sleep`.
-  Check that dependency before shrinking the base image.
+  entrypoint and help by default. The `scratch` image contains the static
+  binary and the builder's CA bundle. Test HTTPS without assuming a shell.
 - **Archives.** [.goreleaser.yaml](../../../.goreleaser.yaml) defines target
   systems, archive names and checksum output. Its pre-build hooks run
   module tidy and generation. Review any resulting diff. Keep generated
