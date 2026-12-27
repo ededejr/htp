@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -114,6 +115,7 @@ func TestOneShotRun(t *testing.T) {
 		switch endpoint {
 		case "POST ":
 			var create struct {
+				Name       string
 				Region     string
 				SkipLaunch bool `json:"skip_launch"`
 				Config     struct {
@@ -137,7 +139,7 @@ func TestOneShotRun(t *testing.T) {
 				!slices.Equal(cfg.Init.Exec, []string{"/htp-worker"}) {
 				t.Errorf("unexpected Machine request: %+v", create)
 			}
-			fmt.Fprint(w, `{"id":"abc","metadata":{"id":"other"},"region":"yyz","private_ip":"fdaa:0:1::2"}`)
+			fmt.Fprintf(w, `{"id":"abc","name":%q,"metadata":{"id":"other"},"region":"yyz","private_ip":"fdaa:0:1::2"}`, create.Name)
 		case "GET /abc/wait":
 			state := r.URL.Query().Get("state")
 			calls[len(calls)-1] += " " + state
@@ -167,23 +169,79 @@ func TestOneShotRun(t *testing.T) {
 	}
 }
 
-func TestRejectAmbiguousMachineID(t *testing.T) {
-	for _, fields := range []string{
-		`"id":"abc","id":"def"`, `"id":"abc","ID":"def"`,
-		`"id":"abc","\u0069d":"abc"`, `"id":"abc","id":null`,
+func TestRecoverUncertainCreate(t *testing.T) {
+	for _, tc := range []struct {
+		name, reply, list string
+		wantDeletes       int
+	}{
+		{"missing ID", `{"name":%q}`, "", 1},
+		{"duplicate ID", `{"name":%q,"id":"abc","id":"def"}`, "", 1},
+		{"mixed case ID", `{"name":%q,"id":"abc","ID":"def"}`, "", 1},
+		{"escaped ID", `{"name":%q,"id":"abc","\u0069d":"abc"}`, "", 1},
+		{"null ID", `{"name":%q,"id":"abc","id":null}`, "", 1},
+		{"wrong name", `{"id":"abc","name":"other"}`, "", 1},
+		{"incomplete reply", `{"name":%q,"id":"abc"`, "", 1},
+		{"cancel during create", "", "", 1},
+		{"unconfirmed deletion", `{"name":%q}`, "", 1},
+		{"conflicting matches", `{}`, `[{"name":%[1]q,"id":"abc"},{"name":%[1]q,"id":"def"}]`, 0},
+		{"ambiguous lookup", `{}`, `[{"name":%q,"id":"abc","ID":"def"}]`, 0},
+		{"repeated name", `{}`, `[{"name":"other","name":%q,"id":"abc"}]`, 0},
+		{"repeated ID", `{}`, `[{"name":"other","id":"abc"},{"name":%q,"id":"abc"}]`, 0},
+		{"invalid ID", `{}`, `[{"name":%q,"id":"../other"}]`, 0},
 	} {
-		t.Run(fields, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var name string
+			var deletes, lookups int
+			var mu sync.Mutex
 			client := testClient(t, func(w http.ResponseWriter, r *http.Request) {
-				if r.Method != "POST" || r.URL.Path != machines {
-					t.Errorf("acted on ambiguous ID: %s %s", r.Method, r.URL.Path)
-					http.Error(w, "", 400)
-					return
+				mu.Lock()
+				defer mu.Unlock()
+				switch r.Method + " " + strings.TrimPrefix(r.URL.Path, machines) {
+				case "POST ":
+					var create struct{ Name string }
+					if json.NewDecoder(r.Body).Decode(&create) != nil || !strings.HasPrefix(create.Name, "htp-") || name != "" {
+						t.Error("expected one named Machine creation")
+					}
+					name = create.Name
+					if tc.name == "cancel during create" {
+						cancel()
+						return
+					}
+					fmt.Fprint(w, strings.ReplaceAll(tc.reply, "%q", fmt.Sprintf("%q", name)))
+				case "GET ":
+					lookups++
+					if tc.list != "" {
+						fmt.Fprintf(w, tc.list, name)
+					} else if tc.name == "missing ID" && lookups == 1 {
+						fmt.Fprint(w, `[{"name":"another","id":"def"}]`)
+					} else {
+						fmt.Fprintf(w, `[{"name":"another","id":"def"},{"name":%q,"id":"owned"}]`, name)
+					}
+				case "DELETE /owned":
+					deletes++
+					if tc.name == "unconfirmed deletion" {
+						fmt.Fprint(w, `{"ok":false,"ok":true}`)
+					} else {
+						fmt.Fprint(w, `{"ok":true}`)
+					}
+				default:
+					t.Errorf("unsafe request: %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(400)
 				}
-				fmt.Fprintf(w, `{%s,"region":"iad"}`, fields)
 			})
-			_, err := client.Run(t.Context(), "yyz", testPlan)
-			if err == nil || !strings.Contains(err.Error(), "check the app") {
-				t.Fatalf("expected manual cleanup warning, got %v", err)
+			_, err := client.Run(ctx, "yyz", testPlan)
+			mu.Lock()
+			defer mu.Unlock()
+			if err == nil || lookups == 0 || deletes != tc.wantDeletes || strings.Contains(err.Error(), "check the app") != (tc.wantDeletes == 0) {
+				t.Fatalf("lookups=%d deletes=%d error=%v", lookups, deletes, err)
+			}
+			if strings.Contains(err.Error(), "did not confirm") != (tc.name == "unconfirmed deletion") {
+				t.Errorf("unexpected deletion result: %v", err)
+			}
+			if ctx.Err() != nil && !errors.Is(err, context.Canceled) {
+				t.Errorf("lost cancellation: %v", err)
 			}
 		})
 	}
@@ -246,19 +304,26 @@ func TestRunCleanup(t *testing.T) {
 			client := testClient(t, func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case machines:
+					var create struct{ Name string }
+					if r.Method != "POST" || json.NewDecoder(r.Body).Decode(&create) != nil {
+						t.Error("expected a create request")
+						w.WriteHeader(400)
+						return
+					}
+					fmt.Fprintf(w, `{"name":%q,`, create.Name)
 					if tc.name == "non-string placement" {
-						fmt.Fprint(w, `{"region":7,"id":"def"}`)
+						fmt.Fprint(w, `"region":7,"id":"def"}`)
 						return
 					}
 					if tc.name == "duplicate placement" {
-						fmt.Fprint(w, `{"id":"def","region":"iad","region":"yyz","private_ip":"fdaa:0:1::2"}`)
+						fmt.Fprint(w, `"id":"def","region":"iad","region":"yyz","private_ip":"fdaa:0:1::2"}`)
 						return
 					}
 					if tc.name == "public address" {
-						fmt.Fprint(w, `{"id":"def","region":"yyz","private_ip":"2606:4700::1"}`)
+						fmt.Fprint(w, `"id":"def","region":"yyz","private_ip":"2606:4700::1"}`)
 						return
 					}
-					fmt.Fprintf(w, `{"id":"def","region":%q,"private_ip":"fdaa:0:1::2"}`, tc.region)
+					fmt.Fprintf(w, `"id":"def","region":%q,"private_ip":"fdaa:0:1::2"}`, tc.region)
 				case machines + "/def/wait":
 					if tc.region != "yyz" || tc.name == "duplicate placement" {
 						t.Error("should have rejected placement")
