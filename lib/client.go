@@ -28,7 +28,7 @@ type RequestOptions struct {
 	Body         string
 	Timeout      time.Duration
 	Fresh        bool
-	MaxIdleConns int // Across hosts per transport. Zero uses the configured concurrency.
+	MaxIdleConns int // HTTP/1.1 idle limit across hosts per transport. Zero uses concurrency.
 	Protocol     string
 	Compression  bool
 	TagParam     string
