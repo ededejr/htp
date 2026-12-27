@@ -14,7 +14,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"weak"
 )
 
 // RequestOptions controls all requests sent by a Client. OnResponse runs once
@@ -70,6 +72,33 @@ type Client struct {
 	transport *clientTransport
 	template  *http.Request
 	opts      RequestOptions
+}
+
+// net/http can put a speculative dial into the idle pool before any request
+// uses it. Track first acquisition on the socket itself. A weak owner keeps
+// an idle socket from retaining the initiating trace and its callbacks.
+type measuredConn struct {
+	net.Conn
+	used  atomic.Bool
+	owner weak.Pointer[httptrace.ClientTrace]
+}
+
+// acquire distinguishes first use from dialing. In HTTP/2 another request
+// can acquire the connection first, even while its own dial is in flight.
+func acquire(info httptrace.GotConnInfo, trace *httptrace.ClientTrace) (reused, ownDial bool) {
+	conn := info.Conn
+	for {
+		switch c := conn.(type) {
+		case *tls.Conn:
+			conn = c.NetConn()
+		case *measuredConn:
+			reused = c.used.Swap(true)
+			return reused, !reused && !info.Reused && trace != nil && c.owner.Value() == trace
+		default:
+			// The strict HTTP/2 proxy dialer bypasses DialContext.
+			return info.Reused, false
+		}
+	}
 }
 
 type clientTransport struct {
@@ -291,9 +320,16 @@ func newClient(target string, opts RequestOptions, concurrency int, proxy func(*
 	if err != nil {
 		return nil, err
 	}
+	dialer := &net.Dialer{Timeout: opts.Timeout, KeepAlive: 30 * time.Second}
 	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := dialer.DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			return &measuredConn{Conn: conn, owner: weak.Make(httptrace.ContextClientTrace(ctx))}, nil
+		},
 		Proxy:                 proxy,
-		DialContext:           (&net.Dialer{Timeout: opts.Timeout, KeepAlive: 30 * time.Second}).DialContext,
 		TLSClientConfig:       &tls.Config{},
 		TLSHandshakeTimeout:   opts.Timeout,
 		ExpectContinueTimeout: time.Second,
@@ -408,7 +444,17 @@ func (c *Client) Do(ctx context.Context, sequence int, body io.Writer) Sample {
 			err = closeErr
 		}
 	}
-	s.Total = time.Since(start)
+	finished := time.Now()
+	s.Total = finished.Sub(start)
+	// Buffered decoding and writes may complete without another network read.
+	// Check the completion instant even if the timer has not fired yet.
+	if err == nil {
+		if ctx.Err() == context.Canceled {
+			err = context.Canceled
+		} else if deadline, ok := ctx.Deadline(); ok && !finished.Before(deadline) {
+			err = context.DeadlineExceeded
+		}
+	}
 	target := *req.URL
 	target.User, target.Fragment, target.RawFragment = nil, "", ""
 	// ProxyFromEnvironment is stable for the process. Resolve the final hop
@@ -500,21 +546,20 @@ type hopTrace struct {
 	sample             Sample
 	dnsStart, tlsStart time.Time
 	dials              map[string]time.Time
+	connected          string
+	acquired           bool
+	handshakes         int
 }
 
 func (t *hopTrace) snapshot() Sample {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	s := t.sample
-	if s.Reused {
-		// Concurrent speculative dials did not supply this connection.
-		s.DNS, s.Connect, s.TLS = 0, 0, 0
-	}
-	return s
+	return t.sample
 }
 
 func (t *hopTrace) hooks(start time.Time) *httptrace.ClientTrace {
-	return &httptrace.ClientTrace{
+	var hooks httptrace.ClientTrace
+	hooks = httptrace.ClientTrace{
 		DNSStart: func(httptrace.DNSStartInfo) {
 			t.mu.Lock()
 			defer t.mu.Unlock()
@@ -523,7 +568,7 @@ func (t *hopTrace) hooks(start time.Time) *httptrace.ClientTrace {
 		DNSDone: func(httptrace.DNSDoneInfo) {
 			t.mu.Lock()
 			defer t.mu.Unlock()
-			if !t.dnsStart.IsZero() {
+			if !t.acquired && !t.dnsStart.IsZero() {
 				t.sample.DNS = time.Since(t.dnsStart)
 			}
 		},
@@ -538,29 +583,43 @@ func (t *hopTrace) hooks(start time.Time) *httptrace.ClientTrace {
 		ConnectDone: func(_, addr string, err error) {
 			t.mu.Lock()
 			defer t.mu.Unlock()
-			if at, ok := t.dials[addr]; ok && err == nil && t.sample.Connect == 0 {
+			if at, ok := t.dials[addr]; !t.acquired && ok && err == nil && t.sample.Connect == 0 {
 				t.sample.Connect = time.Since(at)
+				t.connected = addr
 			}
 			delete(t.dials, addr)
 		},
 		TLSHandshakeStart: func() {
 			t.mu.Lock()
 			defer t.mu.Unlock()
+			t.handshakes++
 			t.tlsStart = time.Now()
 		},
 		TLSHandshakeDone: func(tls.ConnectionState, error) {
 			t.mu.Lock()
 			defer t.mu.Unlock()
-			if !t.tlsStart.IsZero() {
+			if !t.acquired && !t.tlsStart.IsZero() {
 				t.sample.TLS = time.Since(t.tlsStart)
 			}
 		},
 		GotConn: func(info httptrace.GotConnInfo) {
 			t.mu.Lock()
 			defer t.mu.Unlock()
-			t.sample.Reused = info.Reused
+			reused, ownDial := acquire(info, &hooks)
+			t.sample.Reused = reused
+			// Freeze setup timings at acquisition. Callbacks lack a
+			// connection ID, so omit ambiguous phases on transport retry.
+			if t.acquired || !ownDial {
+				t.sample.DNS, t.sample.Connect, t.sample.TLS = 0, 0, 0
+			} else if t.handshakes > 1 {
+				t.sample.TLS = 0
+			}
+			t.acquired = true
 			addr := info.Conn.RemoteAddr()
 			t.sample.RemoteAddr = addr.String()
+			if t.connected != t.sample.RemoteAddr {
+				t.sample.Connect = 0
+			}
 			if tcp, ok := addr.(*net.TCPAddr); ok {
 				t.sample.IPFamily = "ipv6"
 				if tcp.IP.To4() != nil {
@@ -576,4 +635,5 @@ func (t *hopTrace) hooks(start time.Time) *httptrace.ClientTrace {
 			}
 		},
 	}
+	return &hooks
 }

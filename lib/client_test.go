@@ -10,10 +10,12 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"net/url"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -548,5 +550,119 @@ func TestClientOmitsProxyFailureText(t *testing.T) {
 	defer c.Close()
 	if s := c.Do(t.Context(), 1, nil); s.Error == "" || strings.Contains(s.ErrorDetail, "private") {
 		t.Fatalf("unexpected proxy failure: %+v", s)
+	}
+}
+
+// The transport can finish a speculative dial for request 2 after request 2
+// has acquired the first socket. Request 3 gets the unused socket from the pool.
+func TestClientLateDialFirstUse(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	first, second := make(chan struct{}), make(chan struct{})
+	releaseFirst, releaseSecond := make(chan struct{}), make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("n") {
+		case "1":
+			close(first)
+			select {
+			case <-releaseFirst:
+			case <-ctx.Done():
+			}
+		case "2":
+			close(second)
+			select {
+			case <-releaseSecond:
+			case <-ctx.Done():
+			}
+		}
+		io.WriteString(w, r.RemoteAddr)
+	}))
+	defer server.Close()
+	c, err := NewClient(server.URL, RequestOptions{TagParam: "n"}, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	dial := c.transport.DialContext
+	var calls atomic.Int32
+	c.transport.DialContext = func(dialCtx context.Context, network, address string) (net.Conn, error) {
+		if calls.Add(1) == 2 {
+			close(releaseFirst)
+			select {
+			case <-second:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		return dial(dialCtx, network, address)
+	}
+	var peers [3]bytes.Buffer
+	samples := make(chan Sample, 2)
+	go func() { samples <- c.Do(ctx, 1, &peers[0]) }()
+	select {
+	case <-first:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	go func() { samples <- c.Do(ctx, 2, &peers[1]) }()
+	select {
+	case <-second:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	third := c.Do(ctx, 3, &peers[2])
+	close(releaseSecond)
+	one, two := <-samples, <-samples
+	if !one.OK() || !two.OK() || !third.OK() || one.Reused == two.Reused || peers[0].String() != peers[1].String() || peers[1].String() == peers[2].String() {
+		t.Fatalf("expected two uses of one socket and one of another: %+v %+v %+v", one, two, third)
+	}
+	if third.Reused || third.Connect != 0 {
+		t.Fatalf("first use of a pooled socket has no setup time: %+v", third)
+	}
+}
+
+func TestClientBorrowedHTTP2Dial(t *testing.T) {
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+	c := testClient(t, server.URL, RequestOptions{Protocol: "h2"})
+	c.transport.TLSClientConfig.RootCAs = server.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
+	dial := c.transport.DialContext
+	c.transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		// Force the trace to see a speculative connect, but give the
+		// serving socket a different owner as in a multiplexed race.
+		trace := httptrace.ContextClientTrace(ctx)
+		trace.ConnectStart(network, address)
+		trace.ConnectDone(network, address, nil)
+		return dial(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{}), network, address)
+	}
+	s := c.Do(t.Context(), 1, nil)
+	if !s.OK() || s.Reused || s.Connect != 0 || s.TLS != 0 {
+		t.Fatalf("expected first acquisition without borrowed setup timings: %+v", s)
+	}
+}
+
+type waitingWriter <-chan struct{}
+
+func (w waitingWriter) Write(p []byte) (int, error) {
+	<-w
+	return len(p), nil
+}
+
+func TestClientDeadlineAfterBufferedRead(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Encoding", "gzip")
+		z := gzip.NewWriter(w)
+		io.WriteString(z, "body")
+		z.Close()
+	}))
+	defer server.Close()
+	c := testClient(t, server.URL+"?private=1", RequestOptions{Compression: true})
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	s := c.Do(ctx, 1, waitingWriter(ctx.Done()))
+	if s.OK() || s.Error != "timeout" || s.Status != 200 || s.Bytes != 4 || s.URL != server.URL {
+		t.Fatalf("expected a timed out write with status and byte count: %+v", s)
 	}
 }
