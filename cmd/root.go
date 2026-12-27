@@ -1,42 +1,67 @@
 package cmd
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/spf13/cobra"
 )
 
-func init() {
-	rootCmd.CompletionOptions.DisableDefaultCmd = true
-	rootCmd.SetHelpCommand(&cobra.Command{
-		Use:    "__help",
-		Hidden: true,
-	})
+var errMeasurements = errors.New("one or more measurements failed")
+
+func newRootCommand() *cobra.Command {
+	var opts requestOptions
+	root := &cobra.Command{
+		Use:           "htp [url]",
+		Short:         "Inspect HTTP requests and measure web performance",
+		Example:       "  htp https://edede.com --trace\n  htp https://edede.com --count 5 --interval 1s --json",
+		Args:          cobra.MaximumNArgs(1),
+		SilenceErrors: true,
+		SilenceUsage:  true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if len(args) == 0 {
+				return cmd.Help()
+			}
+			if err := validateLimits(cmd, "count", opts.Count, opts.Duration); err != nil {
+				return err
+			}
+			cfg, err := buildRequestConfig(args[0], opts)
+			if err != nil {
+				return err
+			}
+			return runRequestConfig(cmd.Context(), cmd.OutOrStdout(), cfg)
+		},
+	}
+	root.CompletionOptions.DisableDefaultCmd = true
+	root.SetHelpCommand(&cobra.Command{Use: "__help", Hidden: true})
+	addRequestFlags(root, &opts, true)
+	flags := root.Flags()
+	flags.BoolVar(&opts.Trace, "trace", false, "Show connection, first-byte and total timings")
+	flags.DurationVar(&opts.Interval, "interval", 0, "Pause between requests")
+	flags.DurationVar(&opts.Duration, "duration", 0, "Issue sequential requests for a positive duration")
+	flags.IntVarP(&opts.Count, "count", "n", 0, "Positive number of sequential requests")
+	root.AddCommand(newBenchCommand(), newLoadCommand(), newCompareCommand())
+	return root
 }
 
-var rootCmd = &cobra.Command{
-	Use:   "htp [url]",
-	Short: "make HTTP requests and run load tests",
-	Long:  "htp is a cli tool for making and measuring http requests",
-	Args:  cobra.MaximumNArgs(1),
-	RunE: func(cmd *cobra.Command, args []string) error {
-		if len(args) == 0 {
-			return cmd.Help()
-		}
-
-		config, err := buildRequestConfig(args[0], requestFlags)
-		if err != nil {
-			return err
-		}
-
-		return runRequestConfig(config)
-	},
-}
-
+// Execute runs htp. Exit 2 preserves usable reports containing failed requests.
 func Execute() {
-	if err := rootCmd.Execute(); err != nil {
-		fmt.Println(err)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	err := newRootCommand().ExecuteContext(ctx)
+	stop()
+	switch {
+	case err == nil:
+		return
+	case errors.Is(err, errMeasurements):
+		os.Exit(2)
+	case errors.Is(err, context.Canceled):
+		os.Exit(130)
+	default:
+		fmt.Fprintln(os.Stderr, "htp:", err)
 		os.Exit(1)
 	}
 }
