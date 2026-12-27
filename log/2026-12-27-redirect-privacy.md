@@ -36,6 +36,8 @@
 - Applied the same origin check to proxy credentials. Distinct Unicode DNS
   names and case-sensitive IPv6 zones must not share CONNECT credentials.
   Expanded and compressed forms of one IPv6 address share an origin.
+- Verified that an IPv6 redirect keeps explicit authorization and cookies
+  when Go would otherwise drop them on the change of spelling.
 - A CGI proxy configuration blocked a remote HTTP dry run. Kept local
   proxy preflight in client creation and comparison, leaving remote template
   validation independent of the controller's environment.
