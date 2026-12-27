@@ -1,0 +1,286 @@
+// Package probe runs a bounded series of GET requests at each requested location.
+package probe
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/ededejr/htp/lib"
+)
+
+// Plan describes the same sequential GET requests for local and Fly runs.
+type Plan struct {
+	Target      string        `json:"target"`
+	Count       int           `json:"count"`
+	Interval    time.Duration `json:"intervalNs"`
+	Timeout     time.Duration `json:"timeoutNs"`
+	Fresh       bool          `json:"fresh"`
+	Protocol    string        `json:"protocol"`
+	Compression bool          `json:"compression"`
+}
+
+// Batch is the response from one probe. Machine startup and teardown are excluded.
+type Batch struct {
+	Region  string        `json:"region"`
+	Elapsed time.Duration `json:"elapsedNs"`
+	Samples []lib.Sample  `json:"samples"`
+}
+
+// decodeBatch reads one htp --json record per request. The runner has
+// already verified placement, so only it supplies the region.
+func decodeBatch(data []byte, region string, count int) (Batch, error) {
+	if count < 1 {
+		return Batch{}, errors.New("expected at least one probe sample")
+	}
+	samples := make([]lib.Sample, 0, count)
+	for line := range bytes.Lines(data) {
+		if len(samples) == count {
+			return Batch{}, errors.New("too many probe samples")
+		}
+		// These fields can legitimately be zero, but omitting one could
+		// silently change the reported connection type or error counts.
+		var record struct {
+			lib.Sample
+			Status *int   `json:"status"`
+			Bytes  *int64 `json:"bytes"`
+			Reused *bool  `json:"reused"`
+		}
+		if err := json.Unmarshal(line, &record); err != nil {
+			return Batch{}, fmt.Errorf("invalid JSON on probe line %d", len(samples)+1)
+		}
+		if record.Status == nil || record.Bytes == nil || record.Reused == nil {
+			return Batch{}, fmt.Errorf("incomplete probe sample %d", len(samples)+1)
+		}
+		s := record.Sample
+		s.Status, s.Bytes, s.Reused = *record.Status, *record.Bytes, *record.Reused
+		if s.StartedAt.IsZero() || s.URL == "" || s.Bytes < 0 || s.Total <= 0 ||
+			(s.Status != 0 && (s.Status < 100 || s.Status > 999)) ||
+			(s.Error == "" && (s.FirstByte == 0 || s.Status == 0 || s.Protocol == "")) {
+			return Batch{}, fmt.Errorf("invalid probe sample %d", len(samples)+1)
+		}
+		for _, phase := range []time.Duration{s.FirstByte, s.DNS, s.Connect, s.TLS} {
+			if phase < 0 || phase > s.Total {
+				return Batch{}, fmt.Errorf("invalid timing for probe sample %d", len(samples)+1)
+			}
+		}
+		samples = append(samples, s)
+	}
+	if len(samples) != count {
+		return Batch{}, fmt.Errorf("received %d of %d probe samples", len(samples), count)
+	}
+	return measuredBatch(region, samples)
+}
+
+func measuredBatch(region string, samples []lib.Sample) (Batch, error) {
+	var end time.Time
+	for _, s := range samples {
+		if s.StartedAt.Before(end) {
+			return Batch{}, errors.New("overlapping or out-of-order probe samples")
+		}
+		end = s.StartedAt.Add(s.Total)
+	}
+	elapsed := end.Sub(samples[0].StartedAt)
+	// The remote command is limited to 180 seconds, including overhead.
+	if elapsed <= 0 || elapsed > 180*time.Second {
+		return Batch{}, errors.New("invalid probe elapsed time")
+	}
+	return Batch{Region: region, Samples: samples, Elapsed: elapsed}, nil
+}
+
+// Result preserves placement and provider failures separately from HTTP failures.
+type Result struct {
+	Requested string `json:"requested"`
+	Batch
+	Error           string   `json:"error,omitempty"`
+	Successful      int      `json:"successful"`
+	HTTPErrors      int      `json:"httpErrors"`
+	TransportErrors int      `json:"transportErrors"`
+	New             *Timings `json:"new"`
+	Reused          *Timings `json:"reused"`
+}
+
+// Timings describes only completed 2xx responses for one connection type.
+type Timings struct {
+	Count     int                `json:"count"`
+	FirstByte lib.LatencySummary `json:"firstByte"`
+	Total     lib.LatencySummary `json:"total"`
+}
+
+var regionCode = regexp.MustCompile("^[a-z]{3}$")
+
+// Regions expands the six regions listed for new Fly apps. Specific codes can
+// be passed for other regions available to the caller.
+func Regions(value string) ([]string, error) {
+	if value == "all" {
+		value = "sjc,iad,lhr,fra,sin,nrt"
+	}
+	locations := strings.Split(value, ",")
+	if len(locations) > 32 {
+		return nil, errors.New("at most 32 regions per run")
+	}
+	seen := map[string]bool{}
+	for i, v := range locations {
+		name := strings.TrimSpace(v)
+		if !regionCode.MatchString(name) || name == "any" || name == "all" || seen[name] {
+			return nil, fmt.Errorf("expected distinct three-letter region codes, got %q", name)
+		}
+		locations[i] = name
+		seen[name] = true
+	}
+	return locations, nil
+}
+
+// Validate rejects malformed work before it can allocate a Machine.
+func (p Plan) Validate() error {
+	u, err := url.Parse(p.Target)
+	if err != nil || u.User != nil || u.Hostname() == "" || u.Fragment != "" || (u.Scheme != "https" && u.Scheme != "http") {
+		return errors.New("use an HTTP(S) URL without credentials or fragments")
+	}
+	if p.Protocol != "auto" && p.Protocol != "http/1.1" && !(p.Protocol == "h2" && u.Scheme == "https") {
+		return errors.New("protocol must be auto, http/1.1, or h2 for HTTPS")
+	}
+	if p.Count < 1 || p.Count > 100 {
+		return errors.New("count must be between 1 and 100")
+	}
+	const budget = 150 * time.Second
+	if p.Interval < 0 || p.Interval > budget || p.Timeout <= 0 || p.Timeout > budget ||
+		time.Duration(p.Count)*p.Timeout+time.Duration(p.Count-1)*p.Interval > budget {
+		return errors.New("use a positive timeout and nonnegative interval fitting 150s per region including all timeouts and pauses")
+	}
+	return nil
+}
+
+// Measure runs sequentially in one process, sharing the same client as htp bench.
+func (p Plan) Measure(ctx context.Context, region string) (Batch, error) {
+	if err := p.Validate(); err != nil {
+		return Batch{}, err
+	}
+	client, err := lib.NewClient(p.Target, lib.RequestOptions{
+		Protocol: p.Protocol, Timeout: p.Timeout, Fresh: p.Fresh, Compression: p.Compression,
+	}, 1)
+	if err != nil {
+		return Batch{}, err
+	}
+	defer client.Close()
+	samples := make([]lib.Sample, 0, p.Count)
+	for i := 0; i < p.Count; i++ {
+		if i > 0 && p.Interval > 0 {
+			select {
+			case <-ctx.Done():
+				return Batch{}, ctx.Err()
+			case <-time.After(p.Interval):
+			}
+		}
+		if ctx.Err() != nil {
+			return Batch{}, ctx.Err()
+		}
+		sample := client.Do(ctx, i+1, nil)
+		sample.Headers = nil
+		samples = append(samples, sample)
+	}
+	batch, err := measuredBatch(region, samples)
+	if err != nil {
+		return Batch{}, err
+	}
+	return batch, ctx.Err()
+}
+
+// Runner verifies the requested placement and returns htp's JSON lines.
+type Runner interface {
+	Run(ctx context.Context, region string, command []string) ([]byte, error)
+}
+
+// Run executes a bounded number of Machines in parallel and reports results in input order.
+func (p Plan) Run(ctx context.Context, runner Runner, regions []string, parallel int) ([]Result, error) {
+	if err := p.Validate(); err != nil {
+		return nil, err
+	}
+	codes, err := Regions(strings.Join(regions, ","))
+	if err != nil {
+		return nil, err
+	}
+	regions = codes
+	if parallel < 1 || parallel > 32 {
+		return nil, errors.New("parallel must be between 1 and 32")
+	}
+	command := []string{"/htp", p.Target, "--count", strconv.Itoa(p.Count), "--json",
+		"--interval", p.Interval.String(), "--timeout", p.Timeout.String(), "--protocol", p.Protocol}
+	if p.Fresh {
+		command = append(command, "--fresh")
+	}
+	if p.Compression {
+		command = append(command, "--compression")
+	}
+	results := make([]Result, len(regions))
+	jobs := make(chan int, len(regions))
+	for i := range regions {
+		jobs <- i
+	}
+	close(jobs)
+	var wg sync.WaitGroup
+	for n := 0; n < parallel && n < len(regions); n++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range jobs {
+				region := regions[i]
+				if ctx.Err() != nil {
+					results[i] = Result{Requested: region, Error: ctx.Err().Error()}
+					continue
+				}
+				data, err := runner.Run(ctx, region, command)
+				var b Batch
+				if len(data) > 0 || err == nil {
+					var decodeErr error
+					b, decodeErr = decodeBatch(data, region, p.Count)
+					err = errors.Join(err, decodeErr)
+				}
+				results[i] = b.Result(region)
+				if err != nil {
+					results[i].Error = err.Error()
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return results, ctx.Err()
+}
+
+// Result splits fresh and reused connections before computing either distribution.
+func (b Batch) Result(requested string) Result {
+	r := Result{Requested: requested, Batch: b}
+	var fresh, reused []lib.Sample
+	for _, s := range b.Samples {
+		switch {
+		case s.Error != "":
+			r.TransportErrors++
+		case !s.OK():
+			r.HTTPErrors++
+		case s.Reused:
+			reused = append(reused, s)
+		default:
+			fresh = append(fresh, s)
+		}
+	}
+	r.Successful = len(fresh) + len(reused)
+	timings := func(samples []lib.Sample) *Timings {
+		if len(samples) == 0 {
+			return nil
+		}
+		return &Timings{Count: len(samples),
+			FirstByte: lib.SummarizeSamples(samples, lib.MeasureHeaders, b.Elapsed).Latency,
+			Total:     lib.SummarizeSamples(samples, lib.MeasureBody, b.Elapsed).Latency}
+	}
+	r.New = timings(fresh)
+	r.Reused = timings(reused)
+	return r
+}
