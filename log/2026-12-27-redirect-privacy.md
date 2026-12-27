@@ -24,4 +24,6 @@
   reflected query before the change. The regressions passed after it.
 - The strict HTTP/2 tunnel test checked the CONNECT and the origin separately.
   Forward proxy tests checked URL credential precedence and a proxy switch.
+- Checked rejected opaque redirects, invalid proxy ports, malformed trailers
+  and a CGI proxy configuration rejected before comparison.
 - `go test -race -count=1 ./...` and `go vet ./...` passed locally.

@@ -86,7 +86,8 @@ duration. Use `--data` for an unambiguous body. HTTP clients follow up to
 nine redirects. A redirect or protocol-level retry can generate extra network
 requests within a single measured attempt.
 
-htp refuses redirects from HTTPS to HTTP before sending the next request.
+htp checks the initial proxy during setup and refuses redirects to
+malformed URLs or from HTTPS to HTTP before sending the next request.
 Other redirects can still forward bodies or custom headers across hosts.
 Use trusted targets when sending private data.
 
