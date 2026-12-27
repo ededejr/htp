@@ -67,6 +67,8 @@ func newCompareCommand() *cobra.Command {
 			side := func(i int) labeledResult {
 				u, _ := url.Parse(args[i]) // Both targets passed validation.
 				u.User = nil
+				u.RawQuery, u.ForceQuery = "", false
+				u.Fragment, u.RawFragment = "", ""
 				return labeledResult{Label: u.String(), Summary: lib.SummarizeSnapshot(snapshots[i], elapsed[i])}
 			}
 			result := comparison{Settings: settings(plans[0]), Left: side(0), Right: side(1), Rounds: rounds}
