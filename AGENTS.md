@@ -40,15 +40,19 @@ the core measurement loop.
 
 ## Pull requests
 
+Write every PR title in the repository's Conventional Commits format
+(`type: [area] summary`), for example `fix: [fly] resolve the Dockerfile path`.
+Use lowercase prose and preserve the case of technical names. Keep the
+full title, including the type and area, in stack links.
+
 Use the `de-sw-prs` skill when drafting, editing or reviewing PR titles,
 descriptions and stack navigation. Follow its `de-writing` guidance and
 independent review process.
 
 If the skills are unavailable, check the diff against the intended base.
-Keep title prose lowercase and preserve technical names. Start the body
-with `### summary` and explain in first person what changed and why.
-Include `### tests` only for checks you ran. For stacked PRs, verify the
-review order, links and current PR marker against GitHub.
+Start the body with `### summary` and explain in first person what changed
+and why. Include `### tests` only for checks you ran. For stacked PRs,
+verify the review order, links and current PR marker against GitHub.
 
 ## Commits and session logs
 

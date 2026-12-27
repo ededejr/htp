@@ -10,6 +10,8 @@
 ### Decisions
 - Refer to the installed skills by name. Keep a short fallback in the
   repository for contributors who don't have them.
+- Apply the repository's `type: [area] summary` convention to PR titles
+  and preserve the full titles in stack links.
 
 ### Changes
 - `AGENTS.md` directs PR authors and reviewers to `de-sw-prs` for titles,
