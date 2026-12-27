@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -47,26 +48,23 @@ func TestDryRunAndValidation(t *testing.T) {
 	}
 }
 
-// Run the actual image entrypoint locally, including the CLI's exit codes.
+// Keep the regional decoder compatible with the ordinary CLI, including exit 2.
 type testRunner struct{ binary string }
 
-func (r testRunner) Run(ctx context.Context, region string, plan probe.Plan) ([]byte, error) {
-	argv := plan.Command()
+func (r testRunner) Run(ctx context.Context, region string, plan probe.Plan) (probe.Batch, error) {
 	switch region {
 	case "fra":
-		return nil, errors.New("no capacity")
+		return probe.Batch{}, errors.New("no capacity")
 	case "sin":
-		return []byte("truncated"), nil
+		return probe.DecodeBatch([]byte("truncated"), region, plan.Count)
 	}
-	if argv[0] != "/htp" {
-		return nil, errors.New("unexpected entrypoint")
-	}
-	out, err := exec.CommandContext(ctx, r.binary, argv[1:]...).Output()
+	out, err := exec.CommandContext(ctx, r.binary, plan.Target, "--count", strconv.Itoa(plan.Count),
+		"--json", "--interval", plan.Interval.String(), "--timeout", plan.Timeout.String()).Output()
 	var exit *exec.ExitError
-	if errors.As(err, &exit) && exit.ExitCode() == 2 {
-		return out, nil
+	if err != nil && !(errors.As(err, &exit) && exit.ExitCode() == 2) {
+		return probe.Batch{}, err
 	}
-	return out, err
+	return probe.DecodeBatch(out, region, plan.Count)
 }
 
 func TestRegionalProbePreservesPartialResults(t *testing.T) {

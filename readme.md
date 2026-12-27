@@ -31,9 +31,9 @@ and flags, save stdout as JSON Lines and label each file with the region
 where the job actually ran. Compare samples with `reused: false` separately
 from those with `reused: true`. Use `--fresh` to measure new connections only.
 
-The [Fly example](examples/fly/README.md) shows how to run a single job or
-launch several and collect a combined report. Its controller runs separately
-from the image. The following preview needs Go and no Fly credentials.
+The [Fly example](examples/fly/README.md) uses a separate worker image
+and the same measurement library. Its controller pulls each batch over
+Fly’s private network. The following preview needs Go and no Fly credentials.
 
 ```sh
 go run ./examples/fly https://edede.com/ --regions all --dry-run
@@ -142,6 +142,6 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o dist/htp-linux-amd64
 ```
 
 Tests use local HTTP and TLS servers. The Fly example tests simulate the
-Machines API and run the compiled htp CLI against a local server. The recorder
-benchmark measures statistics collection for ten synthetic responses and
-excludes network I/O.
+Machines API and a private proxy. They exercise the worker and the
+compiled htp CLI against local servers. The recorder benchmark measures
+statistics collection for ten synthetic responses and excludes network I/O.

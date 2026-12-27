@@ -2,12 +2,17 @@ package fly
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
-	"reflect"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -15,10 +20,70 @@ import (
 	"github.com/ededejr/htp/examples/fly/internal/probe"
 )
 
-const machines = "/v1/apps/htp-probes/machines"
+const (
+	machines   = "/v1/apps/htp-probes/machines"
+	sample     = `"url":"https://example.invalid/","protocol":"HTTP/2.0","bytes":4,"firstByteNs":10,"totalNs":20,"reused":false}`
+	twoSamples = `{"startedAt":"2026-01-01T00:00:00.1Z","status":200,` + sample + "\n" +
+		`{"startedAt":"2026-01-01T00:00:00.12Z","status":503,` + sample + "\n"
+)
+
+// Stand in for flyctl. Exercise the real subprocess, socket and credential
+// handling without a Fly account or a network route to a Machine.
+func TestMain(m *testing.M) {
+	if os.Getenv("HTP_FAKE_PROXY_LOG") == "" || filepath.Base(os.Args[0]) != "fly" {
+		os.Exit(m.Run())
+	}
+	want := []string{"proxy", "worker.sock:8080", "fdaa:0:1::2", "--app", "htp-probes", "--watch-stdin", "--quiet"}
+	if !slices.Equal(os.Args[1:], want) || os.Getenv("FLY_ACCESS_TOKEN") != "FlyV1 test-secret" ||
+		os.Getenv("FLY_API_TOKEN") != "FlyV1 test-secret" || os.Getenv("HTP_PROXY_MODE") == "proxy failed" {
+		os.Exit(1)
+	}
+	ln, err := net.Listen("unix", "worker.sock")
+	if err != nil {
+		os.Exit(1)
+	}
+	_ = http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		f, err := os.OpenFile(os.Getenv("HTP_FAKE_PROXY_LOG"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+		if err != nil || token == "" || token == "FlyV1 test-secret" {
+			os.Exit(1)
+		}
+		fmt.Fprintf(f, "%s %s %x\n", r.Method, r.URL.Path, sha256.Sum256([]byte(token)))
+		f.Close()
+		mode := os.Getenv("HTP_PROXY_MODE")
+		if mode == "redirect" && r.URL.Path == "/results" {
+			http.Redirect(w, r, "/other", http.StatusFound)
+			return
+		}
+		if mode == "failed ACK" && r.URL.Path == "/ack" {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		if r.URL.Path == "/ack" {
+			w.WriteHeader(204)
+			return
+		}
+		fmt.Fprint(w, twoSamples)
+	}))
+	os.Exit(1)
+}
 
 func testClient(t *testing.T, handler http.HandlerFunc) *Client {
 	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("fly proxy uses a Unix socket")
+	}
+	dir := t.TempDir()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(exe, filepath.Join(dir, "fly")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	t.Setenv("HTP_FAKE_PROXY_LOG", filepath.Join(dir, "calls"))
+	t.Setenv("FLY_ACCESS_TOKEN", "different-token")
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
 	client, err := New("htp-probes", "registry.fly.io/htp-probes:1", "FlyV1 test-secret")
@@ -29,24 +94,18 @@ func testClient(t *testing.T, handler http.HandlerFunc) *Client {
 		t.Fatal("unexpected Machines endpoint")
 	}
 	client.machinesURL = server.URL + machines
-	client.logsURL = server.URL + "/api/v1/apps/htp-probes/logs"
 	return client
 }
 
 var testPlan = probe.Plan{
-	Target: "https://example.invalid/?a=1&b=2", Count: 2, Protocol: "auto", Timeout: 5 * time.Second,
+	Target: "https://example.invalid/?a=1&b=2", Count: 2, Protocol: "h2", Timeout: 5 * time.Second,
+	Fresh: true, Compression: true, Interval: 25 * time.Millisecond,
 }
 
 func TestOneShotRun(t *testing.T) {
 	var calls []string
+	var digest string
 	client := testClient(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/v1/apps/htp-probes/logs" {
-			calls = append(calls, "logs")
-			fmt.Fprint(w, fixturePage("",
-				fixtureRecord("one", "abc", "yyz", "app", earlyLine),
-				fixtureRecord("two", "abc", "yyz", "app", lateLine)))
-			return
-		}
 		if r.Header.Get("Authorization") != "Bearer FlyV1 test-secret" {
 			t.Error("missing Machines authorization")
 		}
@@ -62,6 +121,7 @@ func TestOneShotRun(t *testing.T) {
 					AutoDestroy bool `json:"auto_destroy"`
 					Restart     struct{ Policy string }
 					Services    []any
+					Env         map[string]string
 					Init        struct{ Exec []string }
 				}
 			}
@@ -69,12 +129,15 @@ func TestOneShotRun(t *testing.T) {
 				t.Error(err)
 			}
 			cfg := create.Config
-			if create.Region != "yyz" || !create.SkipLaunch || cfg.Image != "registry.fly.io/htp-probes:1" ||
+			var plan probe.Plan
+			digest = cfg.Env["HTP_TOKEN_SHA256"]
+			if len(digest) != 64 || len(cfg.Env) != 3 || cfg.Env["HTP_REGION"] != "yyz" || json.Unmarshal([]byte(cfg.Env["HTP_PLAN"]), &plan) != nil || plan != testPlan ||
+				create.Region != "yyz" || !create.SkipLaunch || cfg.Image != "registry.fly.io/htp-probes:1" ||
 				!cfg.AutoDestroy || cfg.Restart.Policy != "no" || len(cfg.Services) != 0 ||
-				!reflect.DeepEqual(cfg.Init.Exec, testPlan.Command()) {
+				!slices.Equal(cfg.Init.Exec, []string{"/htp-worker"}) {
 				t.Errorf("unexpected Machine request: %+v", create)
 			}
-			fmt.Fprint(w, `{"id":"abc","region":"yyz","created_at":"2026-01-01T00:00:00Z"}`)
+			fmt.Fprint(w, `{"id":"abc","region":"yyz","private_ip":"fdaa:0:1::2"}`)
 		case "GET /abc/wait":
 			state := r.URL.Query().Get("state")
 			calls[len(calls)-1] += " " + state
@@ -85,8 +148,6 @@ func TestOneShotRun(t *testing.T) {
 			fmt.Fprintf(w, `{"ok":true,"state":%q}`, state)
 		case "POST /abc/start":
 			fmt.Fprint(w, `{}`)
-		case "GET /abc/events":
-			fmt.Fprint(w, `[{"type":"destroy"},{"type":"exit","request":{"exit_event":{"exit_code":2,"guest_exit_code":0,"signal":-1,"guest_signal":-1}}}]`)
 		default:
 			t.Errorf("unexpected request %s", endpoint)
 		}
@@ -96,55 +157,47 @@ func TestOneShotRun(t *testing.T) {
 		t.Fatalf("expected both measurements, got %+v, %v", rows, err)
 	}
 	want := []string{"POST ", "GET /abc/wait stopped", "POST /abc/start", "GET /abc/wait destroyed",
-		"GET /abc/wait destroyed", "GET /abc/events", "logs"}
-	if !reflect.DeepEqual(calls, want) {
-		t.Fatalf("unexpected Machine lifecycle: %v", calls)
+		"GET /abc/wait destroyed"}
+	log, err := os.ReadFile(os.Getenv("HTP_FAKE_PROXY_LOG"))
+	if err != nil || string(log) != "GET /results "+digest+"\nPOST /ack "+digest+"\n" {
+		t.Errorf("missing authenticated GET and ACK: %s %v", log, err)
 	}
-}
-
-func TestCheckExit(t *testing.T) {
-	for _, tc := range []struct{ name, event, wantError string }{
-		{"normal", `{"exit_event":{"exit_code":0,"guest_exit_code":0,"signal":-1}}`, ""},
-		{"monitor", `{"MonitorEvent":{"exit_event":{"exit_code":2}}}`, ""},
-		{"missing exit code", `{"exit_event":{}}`, "exit code"},
-		{"missing exit", `{}`, "exit code"},
-		{"guest failed", `{"exit_event":{"exit_code":0,"guest_exit_code":1}}`, "code 1"},
-		{"request failed", `{"exit_event":{"exit_code":1,"error":"test-secret"}}`, "code 1"},
-		{"killed", `{"exit_event":{"exit_code":0,"guest_signal":9}}`, "abnormally"},
-		{"oom", `{"exit_event":{"exit_code":0,"oom_killed":true}}`, "abnormally"},
-		{"canceled", `{"exit_event":{"exit_code":0,"requested_stop":true}}`, "abnormally"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			client := testClient(t, func(w http.ResponseWriter, r *http.Request) {
-				fmt.Fprintf(w, `[{"type":"exit","request":%s}]`, tc.event)
-			})
-			err := client.checkExit(t.Context(), "/abc")
-			if (err == nil) != (tc.wantError == "") || (err != nil && (!strings.Contains(err.Error(), tc.wantError) || strings.Contains(err.Error(), "test-secret"))) {
-				t.Fatalf("got %v, want %q", err, tc.wantError)
-			}
-		})
+	if !slices.Equal(calls, want) {
+		t.Fatalf("unexpected Machine lifecycle: %v", calls)
 	}
 }
 
 func TestRunCleanup(t *testing.T) {
 	for _, tc := range []struct{ name, region, wantError string }{
 		{"wrong placement", "iad", "iad"},
-		{"invalid creation time", "yyz", "creation time"},
+		{"public address", "yyz", "private Fly"},
 		{"cancel before launch", "yyz", "context canceled"},
-		{"cancel after launch", "yyz", "context canceled"},
+		{"cancel after ACK", "yyz", "context canceled"},
+		{"failed ACK", "yyz", "502"},
+		{"redirect", "yyz", "302"},
 		{"start failed", "yyz", "start probe"},
+		{"proxy failed", "yyz", "fly proxy"},
+		{"long socket path", "yyz", "TMPDIR"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
+			t.Setenv("HTP_PROXY_MODE", tc.name)
+			if tc.name == "long socket path" {
+				dir := filepath.Join(t.TempDir(), strings.Repeat("x", 104))
+				if err := os.Mkdir(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("TMPDIR", dir)
+			}
 			client := testClient(t, func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case machines:
-					if tc.name == "invalid creation time" {
-						fmt.Fprint(w, `{"id":"def","region":"yyz","created_at":"test-secret"}`)
+					if tc.name == "public address" {
+						fmt.Fprint(w, `{"id":"def","region":"yyz","private_ip":"2606:4700::1"}`)
 						return
 					}
-					fmt.Fprintf(w, `{"id":"def","region":%q,"created_at":"2026-01-01T00:00:00Z"}`, tc.region)
+					fmt.Fprintf(w, `{"id":"def","region":%q,"private_ip":"fdaa:0:1::2"}`, tc.region)
 				case machines + "/def/wait":
 					if tc.region != "yyz" {
 						t.Error("should have rejected placement")
@@ -155,6 +208,9 @@ func TestRunCleanup(t *testing.T) {
 					}
 					fmt.Fprint(w, `{"ok":true,"state":"stopped"}`)
 				case machines + "/def/start":
+					if tc.name == "proxy failed" || tc.name == "long socket path" {
+						t.Error("started without proxy")
+					}
 					if tc.name == "start failed" {
 						http.Error(w, "test-secret", 412)
 					}
@@ -167,7 +223,20 @@ func TestRunCleanup(t *testing.T) {
 					t.Error("unexpected request")
 				}
 			})
-			_, err := client.Run(ctx, "yyz", testPlan)
+			batch, err := client.Run(ctx, "yyz", testPlan)
+			if tc.name == "failed ACK" || tc.name == "cancel after ACK" {
+				if len(batch.Samples) != 2 || batch.Samples[1].Status != 503 {
+					t.Fatal("lost validated results after delivery")
+				}
+			} else if len(batch.Samples) != 0 {
+				t.Fatal("accepted unverified results")
+			}
+			if tc.name == "redirect" {
+				calls, readErr := os.ReadFile(os.Getenv("HTP_FAKE_PROXY_LOG"))
+				if readErr != nil || !strings.HasPrefix(string(calls), "GET /results ") || strings.Count(string(calls), "\n") != 1 {
+					t.Fatalf("unexpected requests on redirect: %q %v", calls, readErr)
+				}
+			}
 			if err == nil || !strings.Contains(err.Error(), tc.wantError) || !strings.Contains(err.Error(), "def") || !strings.Contains(err.Error(), "409") || strings.Contains(err.Error(), "test-secret") {
 				t.Fatalf("expected safe probe and cleanup errors, got %v", err)
 			}

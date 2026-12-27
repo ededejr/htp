@@ -16,7 +16,7 @@ A normal container measures from its own host.
   target. `all` is a fixed list in [Regions](../../../examples/fly/internal/probe/probe.go).
   Check the codes and total GET budget before running.
 - `--local` makes real GETs on this computer via `Plan.Measure`. It bypasses
-  the image, remote CLI parser and Machines API.
+  the worker image, private proxy and Machines API.
 - For an authorized live run, follow the runbook with a dedicated app,
   trusted image and short-lived token. Machines inherit app secrets. Use a
   public URL without tokens. Start with one region and confirm cleanup before
@@ -24,18 +24,21 @@ A normal container measures from its own host.
 
 ## Follow one result
 
-1. `Plan.Run` constructs an argument vector for the ordinary CLI. Keep
-   requests sequential within each region and bound cross-region parallelism.
-   Fit per-request timeouts and pauses inside the plan budget.
+1. `Plan.Run` passes a bounded plan to the Fly client, which sends it
+   to the worker as JSON in `HTP_PLAN`. Keep requests sequential
+   per region and bound parallelism across regions. Local and remote runs
+   share `Plan.MeasureJSON` and the 2 MiB batch limit.
 2. The [Fly client](../../../examples/fly/internal/fly/client.go) checks
-   placement before starting the command as the main process. Check the
-   exit event and [per-Machine logs](../../../examples/fly/internal/fly/logs.go)
-   after auto-destruction. Retry delayed reads without replaying the probe.
-   Preserve the separate cleanup deadline on cancellation.
-3. `decodeBatch` requires exactly one valid JSON line per attempt, including
-   `status`, `bytes` and `reused` even when zero or false. Keep complete
-   batches on exit 2 or a separate cleanup error. Report placement failures
-   per region. Derive elapsed time from the first start to the last completion.
+   placement and opens a [private proxy](../../../examples/fly/internal/fly/proxy.go)
+   before launch. Keep the local Unix socket private. The
+   [worker](../../../examples/fly/worker/main.go) binds only to its Fly
+   private IPv6 address after measuring. Authenticate reads and acknowledgments
+   with a separate random token per Machine. Never print the token.
+3. The [controller](../../../examples/fly/internal/fly/pull.go) retries
+   interrupted reads without repeating the probe. `DecodeBatch` validates
+   one complete line per attempt before acknowledgment. Keep verified
+   samples on acknowledgment or cleanup errors. Preserve the worker’s
+   45-second expiry and the controller’s separate cleanup deadline.
 4. Compare new and reused connections separately. Report sample counts,
    failed attempts and proxy use. The Cloudflare Ray location describes
    the responding edge. Attribute the probe to the verified Machine region.

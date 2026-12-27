@@ -4,4 +4,6 @@
 !main.go
 !cmd
 !lib
+!examples/fly/internal/probe
+!examples/fly/worker
 **/*_test.go
