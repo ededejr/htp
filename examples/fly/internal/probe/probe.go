@@ -151,8 +151,11 @@ func (p Plan) Validate() error {
 	if p.Private() {
 		return p.validatePrivate()
 	}
-	if len(p.Target) >= 128<<10 {
-		return errors.New("target must be shorter than 128 KiB")
+	// The legacy form is one environment string. Account for escaping,
+	// the key and the terminating NUL on Linux amd64.
+	data, err := json.Marshal(p)
+	if err != nil || len("HTP_PLAN=")+len(data)+1 > 128<<10 {
+		return errors.New("encoded HTP_PLAN exceeds 128 KiB")
 	}
 	u, err := url.Parse(p.Target)
 	if err != nil || u.User != nil || u.Fragment != "" {
@@ -187,16 +190,39 @@ type Runner interface {
 	Run(ctx context.Context, region string, plan Plan) (Batch, error)
 }
 
+func (p Plan) forRegion(i int) Plan {
+	if p.Seed != 0 {
+		seed := p.Seed + uint64(i)
+		// Zero means file order. Skip it when the seed wraps.
+		if seed < p.Seed {
+			seed++
+		}
+		p.Seed = seed
+	}
+	return p
+}
+
+// ValidateRegions checks the largest encoded plan before any Machine
+// starts. A derived seed can have more digits than the supplied seed.
+func (p Plan) ValidateRegions(count int) error {
+	largest := p.Seed
+	for i := 1; i < count; i++ {
+		largest = max(largest, p.forRegion(i).Seed)
+	}
+	p.Seed = largest
+	return p.Validate()
+}
+
 // Run executes a bounded number of Machines in parallel and reports results in input order.
 func (p Plan) Run(ctx context.Context, runner Runner, regions []string, parallel int) ([]Result, error) {
-	if err := p.Validate(); err != nil {
-		return nil, err
-	}
 	codes, err := Regions(strings.Join(regions, ","))
 	if err != nil {
 		return nil, err
 	}
 	regions = codes
+	if err := p.ValidateRegions(len(regions)); err != nil {
+		return nil, err
+	}
 	if parallel < 1 || parallel > 32 {
 		return nil, errors.New("parallel must be between 1 and 32")
 	}
@@ -217,15 +243,7 @@ func (p Plan) Run(ctx context.Context, runner Runner, regions []string, parallel
 					results[i] = Result{Requested: region, Error: ctx.Err().Error()}
 					continue
 				}
-				job := p
-				if job.Seed != 0 {
-					job.Seed += uint64(i)
-					// Zero means file order. Skip it when the seed wraps.
-					if job.Seed < p.Seed {
-						job.Seed++
-					}
-				}
-				b, err := runner.Run(ctx, region, job)
+				b, err := runner.Run(ctx, region, p.forRegion(i))
 				results[i] = b.Result(region)
 				if err != nil {
 					results[i].Error = err.Error()

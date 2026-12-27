@@ -19,10 +19,14 @@
   before encoding each sample and exits 3 on overflow.
 - The CLI now reads route lists from files or stdin. The controller sends
   the list privately and the worker feeds it to `htp routes -`.
+- Check the encoded environment entry for a single URL before launch.
 
 ### Verification
 - A missing-PATH regression sent requests before the fix and none after it.
 - I checked direct requests, bench, loadtest, compare and cancellation
   with the compiled CLI and local servers.
+- I checked the shuffled order, stopping at HTTP 429, and interrupting
+  a command that was waiting for stdin. I also checked the encoded size
+  when the second region’s seed adds a digit.
 - The race suite, vet and module verification passed. Both Linux binaries
   cross-compiled. The container build was blocked before startup.

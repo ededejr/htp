@@ -28,9 +28,7 @@ func main() {
 	// net/http can log unsolicited response bytes, including reflected
 	// credentials, independently of the errors we return to the caller.
 	log.SetOutput(io.Discard)
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	err := newCommand().ExecuteContext(ctx)
-	stop()
+	err := newCommand().Execute()
 	switch {
 	case err == nil:
 		return
@@ -99,9 +97,6 @@ func newCommand() *cobra.Command {
 				}
 				p.Target = args[0]
 			}
-			if err := p.Validate(); err != nil {
-				return err
-			}
 			if local {
 				if cmd.Flags().Changed("regions") {
 					return errors.New("use either --local or --regions")
@@ -121,11 +116,17 @@ func newCommand() *cobra.Command {
 					report.Parallel = len(regions)
 				}
 			}
+			if err := p.ValidateRegions(len(report.Regions)); err != nil {
+				return err
+			}
 			out := cmd.OutOrStdout()
 			if report.DryRun {
 				return report.write(out, cmd.ErrOrStderr(), asJSON)
 			}
-			ctx := cmd.Context()
+			// Keep normal signal handling while opening or reading a list. Once
+			// work can start, cancellation must leave time for Machine cleanup.
+			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
 			if local {
 				b, err := p.Measure(ctx, "local")
 				if err != nil {

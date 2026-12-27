@@ -1,14 +1,19 @@
 package cmd
 
 import (
+	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestRoutesFile(t *testing.T) {
@@ -40,5 +45,39 @@ func TestRoutesFile(t *testing.T) {
 	if !errors.Is(err, errMeasurements) || diag != "" || hits.Load() != 2 ||
 		!strings.Contains(out, server.URL+"/old") || !strings.Contains(out, server.URL+"/ok") || !strings.Contains(out, "302") {
 		t.Fatalf("expected a redirect and the next URL, got %q %q %v (%d requests)", out, diag, err, hits.Load())
+	}
+}
+
+func TestInterruptRouteInput(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("os.Interrupt is unavailable on Windows")
+	}
+	bin := filepath.Join(t.TempDir(), "htp")
+	if out, err := exec.Command("go", "build", "-o", bin, "..").CombinedOutput(); err != nil {
+		t.Fatalf("build htp: %v\n%s", err, out)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	child := exec.CommandContext(ctx, bin, "routes", "-")
+	in, err := child.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer in.Close()
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	// Exceed the pipe buffer so the CLI has started reading. Keep stdin open.
+	_, err = io.WriteString(in, strings.Repeat("\n", 192<<10))
+	if err == nil {
+		err = child.Process.Signal(os.Interrupt)
+	}
+	if err != nil {
+		cancel()
+	}
+	waitErr := child.Wait()
+	var exit *exec.ExitError
+	if err != nil || !errors.As(waitErr, &exit) || exit.ExitCode() != 130 {
+		t.Fatalf("expected exit 130 before EOF: signal %v, wait %v", err, waitErr)
 	}
 }

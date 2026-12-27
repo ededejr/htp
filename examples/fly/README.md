@@ -105,7 +105,8 @@ flyctl 0.4.59 on macOS. Run `fly auth login` first.
 
 Use a dedicated app with no secrets, services or public IPs. Machines
 inherit app secrets. Use a trusted image. The original single-URL form
-puts its URL in Machine configuration. Use a public URL without credentials
+puts its URL in Machine configuration. The encoded `HTP_PLAN` entry,
+including JSON escaping, must fit in 128 KiB. Use a public URL without credentials
 or sensitive query parameters. Command arguments can be visible in shell
 history and in process listings on your machine and the worker. Results can contain query strings,
 response headers and bodies. Treat them as private. Builds and Machines can incur

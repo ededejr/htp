@@ -2,6 +2,7 @@ package probe
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -208,6 +209,22 @@ func TestRouteOrderAndCompleteness(t *testing.T) {
 		if _, err := p.Decode([]byte(strings.Join(invalid, "\n")), "iad"); err == nil {
 			t.Fatal("accepted missing or reordered results")
 		}
+	}
+}
+
+func TestRegionalPlanIncludesLargestSeed(t *testing.T) {
+	p := Plan{Routes: []string{"https://example.invalid/"}, Seed: 9, Rate: 5, Count: 1, Protocol: "auto", Timeout: time.Second}
+	data, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Routes[0] += strings.Repeat("x", MaxPlanBytes-len(data))
+	if err := p.ValidateRegions(1); err != nil {
+		t.Fatal(err)
+	}
+	runner := &sampleRunner{}
+	if _, err := p.Run(t.Context(), runner, []string{"iad", "fra"}, 1); err == nil || runner.region != "" {
+		t.Fatalf("started a region before checking seed 10: %v", err)
 	}
 }
 
