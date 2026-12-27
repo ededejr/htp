@@ -1,4 +1,4 @@
-# htp
+### htp
 
 Inspect an HTTP request, benchmark an endpoint or compare two versions.
 All commands use the same Go HTTP client.
