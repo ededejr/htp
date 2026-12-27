@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -117,6 +118,62 @@ func (opts RequestOptions) ValidateTarget(target string) error {
 	return err
 }
 
+// net/url accepts ports outside the TCP range and some bytes that net/http
+// would silently replace with an empty Host on HTTP/1.1.
+func validAuthority(u *url.URL) bool {
+	host := u.Hostname()
+	if host == "" || strings.ContainsAny(host, "<>\"[]") {
+		return false
+	}
+	if strings.Contains(host, ":") != strings.HasPrefix(u.Host, "[") {
+		return false
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.ParseUint(port, 10, 16)
+		return err == nil && n > 0
+	}
+	return !strings.HasSuffix(u.Host, ":")
+}
+
+// RFC 9110 section 5.1 requires a token for each field name.
+var headerName = regexp.MustCompile("^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
+
+func setRequestHeaders(req *http.Request, headers http.Header) error {
+	h := req.Header
+	for name, values := range headers {
+		if !headerName.MatchString(name) {
+			return errors.New("invalid request header name")
+		}
+		for _, value := range values {
+			if strings.ContainsFunc(value, func(r rune) bool { return r < ' ' && r != '\t' || r == 0x7f }) {
+				return errors.New("invalid request header value")
+			}
+			h.Add(name, value)
+		}
+	}
+	// Go derives framing from the body. Reject overrides it would ignore.
+	if len(h.Values("Transfer-Encoding")) > 0 || len(h.Values("Trailer")) > 0 {
+		return errors.New("htp does not support Transfer-Encoding or Trailer request headers")
+	}
+	if lengths := h.Values("Content-Length"); len(lengths) > 0 {
+		if len(lengths) != 1 || lengths[0] != strconv.FormatInt(req.ContentLength, 10) {
+			return errors.New("provide a single Content-Length matching the request body size in bytes")
+		}
+	}
+	if len(h.Values("User-Agent")) > 1 {
+		return errors.New("provide at most one User-Agent header")
+	}
+	if hosts := h.Values("Host"); len(hosts) > 0 {
+		u, err := url.Parse("http://" + hosts[0])
+		if len(hosts) != 1 || err != nil || u.Host != hosts[0] || !validAuthority(u) {
+			return errors.New("expected a single Host header with a hostname and optional port")
+		}
+		req.Host = hosts[0]
+		h.Del("Host")
+	}
+	return nil
+}
+
 func (opts RequestOptions) template(target string) (*http.Request, error) {
 	if opts.Method == "" && opts.Body != "" {
 		opts.Method = http.MethodPost
@@ -129,8 +186,11 @@ func (opts RequestOptions) template(target string) (*http.Request, error) {
 		}
 		return nil, err
 	}
-	if (req.URL.Scheme != "http" && req.URL.Scheme != "https") || req.URL.Hostname() == "" {
-		return nil, errors.New("expected an http:// or https:// URL with a host")
+	if (req.URL.Scheme != "http" && req.URL.Scheme != "https") || !validAuthority(req.URL) {
+		return nil, errors.New("expected an HTTP or HTTPS URL with a host and optional port from 1 to 65535")
+	}
+	if strings.Contains(req.URL.RawQuery, " ") {
+		return nil, errors.New("escape spaces in the query string as %20 or +")
 	}
 	switch opts.Protocol {
 	case "", "auto", "http/1.1":
@@ -141,14 +201,8 @@ func (opts RequestOptions) template(target string) (*http.Request, error) {
 	default:
 		return nil, fmt.Errorf("invalid protocol %q, expected auto, http/1.1 or h2", opts.Protocol)
 	}
-	for name, values := range opts.Headers {
-		for _, value := range values {
-			req.Header.Add(name, value)
-		}
-	}
-	if host := req.Header.Get("Host"); host != "" {
-		req.Host = host
-		req.Header.Del("Host")
+	if err := setRequestHeaders(req, opts.Headers); err != nil {
+		return nil, err
 	}
 	if opts.Body != "" && req.Header.Get("Content-Type") == "" {
 		req.Header.Set("Content-Type", "application/json")

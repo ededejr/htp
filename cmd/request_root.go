@@ -40,7 +40,7 @@ func addRequestFlags(cmd *cobra.Command, opts *requestOptions, direct bool) {
 		shorthand = "d"
 	}
 	f.StringVarP(&opts.Data, "data", shorthand, "", "Request body (default content type application/json)")
-	f.StringArrayVarP(&opts.Headers, "header", "H", nil, "Request header 'Name: value' (repeatable)")
+	f.StringArrayVarP(&opts.Headers, "header", "H", nil, "Request header 'Name: value' (repeatable except Host, User-Agent and Content-Length). htp controls body framing")
 	f.DurationVar(&opts.Timeout, "timeout", 10*time.Second, "Per-request deadline including body download")
 	f.StringVar(&opts.Protocol, "protocol", "auto", "HTTP protocol: auto, http/1.1 or h2")
 	f.BoolVar(&opts.Fresh, "fresh", false, "Open a new connection per request")
@@ -77,11 +77,11 @@ func buildRequestConfig(target string, opts requestOptions) (requestConfig, erro
 	headers := http.Header{}
 	for _, v := range opts.Headers {
 		key, value, ok := strings.Cut(v, ":")
-		key = textproto.CanonicalMIMEHeaderKey(strings.TrimSpace(key))
+		key = textproto.CanonicalMIMEHeaderKey(strings.Trim(key, " \t"))
 		if !ok || key == "" {
 			return requestConfig{}, fmt.Errorf("expected a header of the form 'Name: value'")
 		}
-		headers.Add(key, strings.TrimSpace(value))
+		headers.Add(key, strings.Trim(value, " \t"))
 	}
 	method := strings.ToUpper(strings.TrimSpace(opts.Method))
 	if method == "" {
@@ -90,7 +90,7 @@ func buildRequestConfig(target string, opts requestOptions) (requestConfig, erro
 			method = http.MethodPost
 		}
 	}
-	if opts.Data != "" && headers.Get("Content-Type") == "" {
+	if opts.Data != "" && len(headers.Values("Content-Type")) == 0 {
 		headers.Set("Content-Type", "application/json")
 	}
 	return requestConfig{

@@ -141,7 +141,7 @@ func Regions(value string) ([]string, error) {
 // Validate rejects malformed work before it can allocate a Machine.
 func (p Plan) Validate() error {
 	u, err := url.Parse(p.Target)
-	if err != nil || u.User != nil || u.Hostname() == "" || u.Fragment != "" || (u.Scheme != "https" && u.Scheme != "http") {
+	if err != nil || u.User != nil || u.Fragment != "" {
 		return errors.New("use an HTTP(S) URL without credentials or fragments")
 	}
 	if p.Protocol != "auto" && p.Protocol != "http/1.1" && !(p.Protocol == "h2" && u.Scheme == "https") {
@@ -155,7 +155,7 @@ func (p Plan) Validate() error {
 		time.Duration(p.Count)*p.Timeout+time.Duration(p.Count-1)*p.Interval > budget {
 		return errors.New("use a positive timeout and nonnegative interval fitting 150s per region including all timeouts and pauses")
 	}
-	return nil
+	return (lib.RequestOptions{}).ValidateTarget(p.Target)
 }
 
 // Measure applies the same validation locally as for a remote batch.

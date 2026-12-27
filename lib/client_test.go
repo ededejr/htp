@@ -68,6 +68,47 @@ func TestClientMeasuresFinalResponse(t *testing.T) {
 	}
 }
 
+func TestValidateTargetAndHeaders(t *testing.T) {
+	for _, target := range []string{"http://example.invalid:0000080", "https://[::1]:65535/a b?q=a%20b+c"} {
+		opts := RequestOptions{Method: "POST", Headers: http.Header{"Content-Length": {"0"}}}
+		if err := opts.ValidateTarget(target); err != nil {
+			t.Errorf("%s: %v", target, err)
+		}
+	}
+	for _, headers := range []http.Header{
+		{"Host": {"[::1]:65536"}},
+		{"Host": {"private:password@example.invalid"}},
+		{"Host": {"example.invalid"}, "HOST": {"second.invalid"}},
+		{"Host": {"bad<host>"}},
+		{"Bad Header": {"value"}},
+		{"X-Test": {"ok", "private\x01"}},
+		{"Proxy-Authorization": {"private\x7f"}},
+		{"Content-Length": {"0", "0"}},
+		{"Content-Length": {"1"}},
+		{"Transfer-Encoding": {""}},
+	} {
+		opts := RequestOptions{Headers: headers}
+		if err := opts.ValidateTarget("https://example.invalid"); err == nil || strings.Contains(err.Error(), "private") {
+			t.Errorf("expected a safe validation error for %q, got %v", headers, err)
+		}
+	}
+}
+
+func TestClientSendsRequestedHostAndLength(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil || string(body) != "é" || r.ContentLength != 2 || r.Host != "[::1]:443" || r.Header.Get("X-Test") != "a\tb" {
+			t.Errorf("unexpected request: host=%s length=%d headers=%v body=%q error=%v", r.Host, r.ContentLength, r.Header, body, err)
+		}
+	}))
+	defer server.Close()
+	headers := http.Header{"host": {"[::1]:443"}, "Content-Length": {"2"}, "X-Test": {"a\tb"}}
+	c := testClient(t, server.URL, RequestOptions{Body: "é", Headers: headers})
+	if s := c.Do(t.Context(), 1, nil); !s.OK() {
+		t.Errorf("request failed: %+v", s)
+	}
+}
+
 func TestClientConcurrentTaggedRequests(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(r.Body)
