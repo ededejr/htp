@@ -21,8 +21,8 @@ type loadCmdFlags struct {
 func addLoadFlags(cmd *cobra.Command, opts *loadCmdFlags, mode lib.MeasureMode) {
 	addRequestFlags(cmd, &opts.request, false)
 	f := cmd.Flags()
-	f.IntVarP(&opts.requests, "requests", "n", 0, "Maximum measured requests")
-	f.DurationVarP(&opts.duration, "duration", "d", 0, "Stop issuing measured requests after this duration")
+	f.IntVarP(&opts.requests, "requests", "n", 0, "Maximum measured requests (must be positive)")
+	f.DurationVarP(&opts.duration, "duration", "d", 0, "Stop issuing measured requests after this positive duration")
 	f.IntVarP(&opts.connections, "connections", "c", 0, "Concurrent in-flight requests (0 selects automatically)")
 	f.StringVar(&opts.measure, "measure", string(mode), "Latency reported: headers (first byte) or body (complete)")
 	f.IntVar(&opts.warmup, "warmup", 0, "Extra requests before measurement, excluded from results")
@@ -31,6 +31,9 @@ func addLoadFlags(cmd *cobra.Command, opts *loadCmdFlags, mode lib.MeasureMode) 
 }
 
 func (opts loadCmdFlags) plan(cmd *cobra.Command, target string) (lib.LoadPlan, error) {
+	if err := validateLimits(cmd, "requests", opts.requests, opts.duration); err != nil {
+		return lib.LoadPlan{}, err
+	}
 	cfg, err := buildRequestConfig(target, opts.request)
 	if err != nil {
 		return lib.LoadPlan{}, err
@@ -45,9 +48,6 @@ func (opts loadCmdFlags) plan(cmd *cobra.Command, target string) (lib.LoadPlan, 
 	plan := lib.LoadPlan{Target: target, Options: cfg.RequestOptions, Connections: opts.connections, Requests: opts.requests,
 		Duration: opts.duration, Warmup: opts.warmup, Rate: opts.rate, Measure: measure}
 	if plan.Duration == 0 && plan.Requests == 0 {
-		if cmd.Flags().Changed("requests") || cmd.Flags().Changed("duration") {
-			return lib.LoadPlan{}, fmt.Errorf("specify a positive request count or duration")
-		}
 		if cmd.Name() == "loadtest" {
 			plan.Requests = 1000
 		} else {

@@ -38,6 +38,11 @@ func newCompareCommand() *cobra.Command {
 				if err != nil {
 					return err
 				}
+				// Validate both request templates before either side can send
+				// a warm-up or a write. Each actual run still owns its pool.
+				if err := plan.Options.ValidateTarget(target); err != nil {
+					return err
+				}
 				plans[i] = plan
 			}
 			// Alternate starting side and merge the distributions, never the percentiles.
