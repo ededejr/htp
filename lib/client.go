@@ -184,9 +184,9 @@ func (opts RequestOptions) prepare(target string, proxy func(*http.Request) (*ur
 	if err != nil {
 		return nil, nil, err
 	}
-	first, err := proxy(req)
-	if err != nil || first != nil && !validAuthority(first) {
-		return nil, nil, errors.New("cannot select proxy for target")
+	first, err := checkedProxy(proxy(req))
+	if err != nil {
+		return nil, nil, err
 	}
 	values := req.Header.Values("Proxy-Authorization")
 	req.Header.Del("Proxy-Authorization")
@@ -194,6 +194,21 @@ func (opts RequestOptions) prepare(target string, proxy func(*http.Request) (*ur
 		return req, nil, nil
 	}
 	return req, &proxyAuth{proxy: first, header: http.Header{"Proxy-Authorization": values}}, nil
+}
+
+// Unknown proxy schemes can fall through to a plaintext HTTP forward.
+func checkedProxy(proxy *url.URL, err error) (*url.URL, error) {
+	if err != nil || proxy != nil && !validAuthority(proxy) {
+		return nil, errors.New("cannot select proxy for target")
+	}
+	if proxy == nil {
+		return nil, nil
+	}
+	switch proxy.Scheme {
+	case "http", "https", "socks5", "socks5h":
+		return proxy, nil
+	}
+	return nil, errors.New("unsupported proxy scheme")
 }
 
 // net/url accepts ports outside the TCP range and some bytes that net/http
@@ -367,8 +382,33 @@ func (c *Client) Close() {
 	c.transport.CloseIdleConnections()
 }
 
+func sameOrigin(a, b *url.URL) bool {
+	port := func(u *url.URL) string {
+		if p := u.Port(); p != "" {
+			return p
+		}
+		if u.Scheme == "https" {
+			return "443"
+		}
+		return "80"
+	}
+	host := func(u *url.URL) string {
+		h := u.Hostname()
+		// Avoid folding distinct Unicode names or case-sensitive IPv6 zones.
+		for _, r := range h {
+			if r > 127 || r == '%' {
+				return h
+			}
+		}
+		return strings.ToLower(h)
+	}
+	return a.Scheme == b.Scheme && host(a) == host(b) && port(a) == port(b)
+}
+
 // Do streams the response to body, or discards it when body is nil. Concurrent
 // callers may share a Client. Only tagged requests use sequence.
+// After a change of origin only bodyless GET and HEAD redirects are allowed,
+// without the original headers, credentials or Referer.
 func (c *Client) Do(ctx context.Context, sequence int, body io.Writer) Sample {
 	ctx, cancel := context.WithTimeout(ctx, c.opts.Timeout)
 	defer cancel()
@@ -392,6 +432,7 @@ func (c *Client) Do(ctx context.Context, sequence int, body io.Writer) Sample {
 	trace := &hopTrace{}
 	req = req.WithContext(httptrace.WithClientTrace(ctx, trace.hooks(start, c.summaryOnly)))
 	client := http.Client{Transport: transport}
+	crossedOrigin := false
 	client.CheckRedirect = func(next *http.Request, via []*http.Request) error {
 		if len(via) >= 10 {
 			return errors.New("stopped after 10 redirects")
@@ -404,6 +445,25 @@ func (c *Client) Do(ctx context.Context, sequence int, body io.Writer) Sample {
 		}
 		if via[len(via)-1].URL.Scheme == "https" && next.URL.Scheme == "http" {
 			return errors.New("refusing redirect from HTTPS to HTTP")
+		}
+		// net/http copies the original headers on every hop, including
+		// redirects back to the first origin. Host and URL auth live separately.
+		first := via[0]
+		crossedOrigin = crossedOrigin || !sameOrigin(first.URL, next.URL)
+		if crossedOrigin {
+			if (next.Method != http.MethodGet && next.Method != http.MethodHead) || (next.Body != nil && next.Body != http.NoBody) {
+				return errors.New("refusing cross-origin redirect with a body or method other than GET or HEAD")
+			}
+			clear(next.Header)
+			next.Host = ""
+			next.URL.User = nil
+		} else if first.Host != first.URL.Host {
+			next.Host = first.Host
+		}
+		if transport.Proxy != nil {
+			if _, err := checkedProxy(transport.Proxy(next)); err != nil {
+				return err
+			}
 		}
 		// Use a separate trace for each hop. Earlier dials may still be finishing.
 		trace = &hopTrace{}
@@ -465,9 +525,14 @@ func (c *Client) Do(ctx context.Context, sequence int, body io.Writer) Sample {
 	target.User, target.Fragment, target.RawFragment = nil, "", ""
 	// ProxyFromEnvironment is stable for the process. Resolve the final hop
 	// after redirects, including on pooled connections and NO_PROXY bypasses.
-	if s.RemoteAddr != "" && transport.Proxy != nil {
+	if transport.Proxy != nil {
 		proxy, proxyErr := transport.Proxy(req)
 		s.ViaProxy = proxyErr == nil && proxy != nil
+		// A failed tunnel handshake never reaches GotConn. Its outer and
+		// inner setup phases cannot be attributed to the serving connection.
+		if s.ViaProxy && transport.strictH2 && proxy.Scheme == "https" {
+			s.DNS, s.Connect, s.TLS = 0, 0, 0
+		}
 	}
 	if err != nil {
 		target.RawQuery, target.ForceQuery = "", false

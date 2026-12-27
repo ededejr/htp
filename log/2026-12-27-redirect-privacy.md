@@ -8,8 +8,9 @@
   requests could also carry credentials intended for a proxy.
 
 ### Decisions
-- Refuse HTTPS downgrades at each hop. Preserve ordinary HTTP and HTTPS
-  redirects, including method and body replay where appropriate.
+- Refuse HTTPS downgrades at each hop. Preserve same-origin body replay
+  and Host overrides. After a change of origin allow only bodyless GET or
+  HEAD and discard caller headers and Referer for the rest of the chain.
 - Bind explicit proxy credentials to the first selected HTTP(S) proxy.
   Leave proxy URL credentials to Go.
 
@@ -26,4 +27,8 @@
   Forward proxy tests checked URL credential precedence and a proxy switch.
 - Checked rejected opaque redirects, invalid proxy ports, malformed trailers
   and a CGI proxy configuration rejected before comparison.
+- A two-port fixture reproduced body and header leaks on cross-origin
+  redirects. Verified rejection before replay and two clean reads after
+  a 303. An unsupported SOCKS4 proxy received plaintext before validation.
+  The regression now rejects it on setup and on redirects.
 - `go test -race -count=1 ./...` and `go vet ./...` passed locally.
