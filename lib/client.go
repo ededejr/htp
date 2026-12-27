@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -394,6 +395,12 @@ func sameOrigin(a, b *url.URL) bool {
 	}
 	host := func(u *url.URL) string {
 		h := u.Hostname()
+		if strings.Contains(h, ":") {
+			if addr, err := netip.ParseAddr(h); err == nil {
+				return addr.String()
+			}
+			return h
+		}
 		// Avoid folding distinct Unicode names or case-sensitive IPv6 zones.
 		for _, r := range h {
 			if r > 127 || r == '%' {
