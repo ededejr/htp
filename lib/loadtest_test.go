@@ -138,6 +138,26 @@ func TestLoadRateSharedAcrossWorkers(t *testing.T) {
 	}
 }
 
+func TestLoadSlowWarmupDoesNotBankRatePermits(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if calls.Add(1) == 1 {
+			time.Sleep(180 * time.Millisecond)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	// The first warm-up outlasts one 100ms interval. The next two starts
+	// must still be paced from the first measured start.
+	snapshot, elapsed, err := RunLoadTest(LoadPlan{
+		Target: server.URL, Measure: MeasureBody, Connections: 2,
+		Rate: 10, Warmup: 1, Requests: 3,
+	})
+	if err != nil || snapshot.Successes != 3 || elapsed < 190*time.Millisecond {
+		t.Fatalf("expected three paced requests, got %d successes in %v: %v", snapshot.Successes, elapsed, err)
+	}
+}
+
 func TestLoadDurationDrainsMeasuredRequestAfterPacedWarmup(t *testing.T) {
 	// The warmup and first measured request are separated by 100 ms, longer
 	// than the entire measurement window. The measured body also outlasts it.
