@@ -115,11 +115,12 @@ The controller keeps raw provider errors out of reports and suppresses
 HTTP library logs that can include response bytes. It still reports the
 failed operation, HTTP status when available and cleanup failures.
 
-The controller gives each probe a random `htp-` name. It checks that name
-and the Machine ID before launch. If the reply is lost or ambiguous, the
-controller reports the failed create and looks up the name for cleanup
-only. It never repeats the create or starts a recovered Machine. It retries
-a missing match and requests forced deletion only for a unique match.
+The controller gives each probe a random `htp-` name and an independent
+`htp_probe` metadata value. It checks the name and Machine ID before launch.
+If the reply is lost or ambiguous, the controller reports the failed create
+and looks up the metadata for cleanup only. It never repeats the create or
+starts a recovered Machine. It retries an empty list and requests forced
+deletion only when one valid ID matches both the name and the metadata.
 Cleanup has its own ten-second deadline, even on cancellation.
 
 If Fly cannot confirm ownership or deletion, or the controller was killed,

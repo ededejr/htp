@@ -36,7 +36,7 @@ var (
 // encoding/json normally accepts the last value for a repeated key. Treat a
 // repeated or mistyped field as missing, so an ambiguous ID cannot authorize a
 // deletion and a unique ID still permits cleanup after a placement failure.
-type machineField[T string | bool] struct {
+type machineField[T any] struct {
 	value T
 	seen  bool
 }
@@ -81,6 +81,12 @@ func New(app, image, token string) (*Client, error) {
 	}, nil
 }
 
+// Fly allows a destroyed Machine's name to be reused. Give each creation
+// a separate random metadata marker for recovery, independent of worker auth.
+type probeIdentity struct {
+	name, marker string
+}
+
 // Run starts the probe itself as the main process. Check placement before
 // sending requests and let Fly destroy the Machine even if we disconnect.
 func (c *Client) Run(ctx context.Context, region string, p probe.Plan) (batch probe.Batch, err error) {
@@ -105,14 +111,15 @@ func (c *Client) Run(ctx context.Context, region string, p probe.Plan) (batch pr
 		return batch, err
 	}
 	// A lost create reply must not force us to guess an ID or repeat the POST.
-	name := "htp-" + strings.ToLower(rand.Text())
+	identity := probeIdentity{name: "htp-" + strings.ToLower(rand.Text()), marker: rand.Text()}
 	create := map[string]any{
-		"name":        name,
+		"name":        identity.name,
 		"region":      region,
 		"skip_launch": true,
 		"config": map[string]any{
-			"image": c.image,
-			"init":  map[string][]string{"exec": {"/htp-worker"}},
+			"image":    c.image,
+			"metadata": map[string]string{"htp_probe": identity.marker},
+			"init":     map[string][]string{"exec": {"/htp-worker"}},
 			"env": map[string]string{
 				"HTP_PLAN": string(plan), "HTP_REGION": region,
 				"HTP_TOKEN_SHA256": fmt.Sprintf("%x", sha256.Sum256([]byte(key))),
@@ -130,24 +137,24 @@ func (c *Client) Run(ctx context.Context, region string, p probe.Plan) (batch pr
 	}
 	err = c.request(ctx, http.MethodPost, "", create, &machine)
 	id := machine.ID.value
-	if err == nil && (machine.Name.value != name || !validName.MatchString(id)) {
+	if err == nil && (machine.Name.value != identity.name || !validName.MatchString(id)) {
 		err = errors.New("missing or ambiguous Machine identity")
 	}
 	if err != nil {
-		if ctx.Err() != nil {
-			err = ctx.Err()
-		}
 		cause := fmt.Errorf("create Fly Machine: %w", err)
+		if ctx.Err() != nil && !errors.Is(err, ctx.Err()) {
+			cause = errors.Join(cause, ctx.Err())
+		}
 		var status statusError
 		if errors.As(err, &status) && status >= 400 && status < 500 && status != http.StatusRequestTimeout {
 			return batch, cause
 		}
-		return batch, errors.Join(cause, c.destroy(name, ""))
+		return batch, errors.Join(cause, c.destroy(identity, ""))
 	}
 	destroyed := false
 	defer func() {
 		if !destroyed {
-			err = errors.Join(err, c.destroy(name, id))
+			err = errors.Join(err, c.destroy(identity, id))
 		}
 	}()
 	path := "/" + id
@@ -187,14 +194,14 @@ func (c *Client) Run(ctx context.Context, region string, p probe.Plan) (batch pr
 	return batch, nil
 }
 
-func (c *Client) destroy(name, id string) error {
+func (c *Client) destroy(identity probeIdentity, id string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if id == "" {
 		var err error
-		id, err = c.findMachine(ctx, name)
+		id, err = c.findMachine(ctx, identity)
 		if err != nil {
-			return fmt.Errorf("check the app for %s: %w", name, err)
+			return fmt.Errorf("check the app for %s: %w", identity.name, err)
 		}
 	}
 	var reply struct{ OK machineField[bool] }
@@ -211,30 +218,29 @@ func (c *Client) destroy(name, id string) error {
 	return nil
 }
 
-// Fly enforces name uniqueness on a best-effort basis. Check the entire
-// unpaginated list. Retry an absent record while creation becomes visible.
-func (c *Client) findMachine(ctx context.Context, name string) (string, error) {
+// Filter the unpaginated list and independently verify the returned marker.
+// Retry only an absent record while creation becomes visible.
+func (c *Client) findMachine(ctx context.Context, identity probeIdentity) (string, error) {
+	type metadata struct {
+		Probe machineField[string] `json:"htp_probe"`
+	}
+	type config struct{ Metadata machineField[metadata] }
+	path := "?metadata.htp_probe=" + identity.marker
 	for attempt := 0; ; attempt++ {
-		var machines []struct{ ID, Name machineField[string] }
-		if err := c.request(ctx, http.MethodGet, "?summary=true", nil, &machines); err != nil {
+		var machines []struct {
+			ID, Name machineField[string]
+			Config   machineField[config]
+		}
+		if err := c.request(ctx, http.MethodGet, path, nil, &machines); err != nil {
 			return "", fmt.Errorf("list Fly Machines: %w", err)
 		}
-		var id string
-		seen := make(map[string]bool, len(machines))
-		for _, m := range machines {
-			if m.Name.value == "" || !validName.MatchString(m.ID.value) || seen[m.ID.value] {
-				return "", errors.New("ambiguous Fly Machine list")
+		if len(machines) > 0 {
+			m := machines[0]
+			if len(machines) != 1 || !validName.MatchString(m.ID.value) ||
+				m.Name.value != identity.name || m.Config.value.Metadata.value.Probe.value != identity.marker {
+				return "", errors.New("cannot verify a unique Fly Machine for this probe")
 			}
-			seen[m.ID.value] = true
-			if m.Name.value == name {
-				if id != "" {
-					return "", errors.New("multiple Fly Machines match the probe name")
-				}
-				id = m.ID.value
-			}
-		}
-		if id != "" {
-			return id, nil
+			return m.ID.value, nil
 		}
 		if attempt == 4 {
 			return "", errors.New("probe missing from Fly Machine list")

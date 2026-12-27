@@ -183,16 +183,18 @@ func TestRecoverUncertainCreate(t *testing.T) {
 		{"incomplete reply", `{"name":%q,"id":"abc"`, "", 1},
 		{"cancel during create", "", "", 1},
 		{"unconfirmed deletion", `{"name":%q}`, "", 1},
-		{"conflicting matches", `{}`, `[{"name":%[1]q,"id":"abc"},{"name":%[1]q,"id":"def"}]`, 0},
-		{"ambiguous lookup", `{}`, `[{"name":%q,"id":"abc","ID":"def"}]`, 0},
-		{"repeated name", `{}`, `[{"name":"other","name":%q,"id":"abc"}]`, 0},
-		{"repeated ID", `{}`, `[{"name":"other","id":"abc"},{"name":%q,"id":"abc"}]`, 0},
-		{"invalid ID", `{}`, `[{"name":%q,"id":"../other"}]`, 0},
+		{"conflicting matches", `{}`, `[{"name":"$name","id":"owned",$config},{"name":"$name","id":"def",$config}]`, 0},
+		{"ambiguous lookup", `{}`, `[{"name":"$name","id":"abc","ID":"owned",$config}]`, 0},
+		{"repeated name", `{}`, `[{"name":"other","name":"$name","id":"owned",$config}]`, 0},
+		{"reused name", `{}`, `[{"name":"$name","id":"owned","config":{"metadata":{"htp_probe":"other"}}}]`, 0},
+		{"wrong name in list", `{}`, `[{"name":"other","id":"owned",$config}]`, 0},
+		{"repeated config", `{}`, `[{"name":"$name","id":"owned","config":{},$config}]`, 0},
+		{"invalid ID", `{}`, `[{"name":"$name","id":"../other",$config}]`, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			var name string
+			var name, marker string
 			var deletes, lookups int
 			var mu sync.Mutex
 			client := testClient(t, func(w http.ResponseWriter, r *http.Request) {
@@ -200,11 +202,18 @@ func TestRecoverUncertainCreate(t *testing.T) {
 				defer mu.Unlock()
 				switch r.Method + " " + strings.TrimPrefix(r.URL.Path, machines) {
 				case "POST ":
-					var create struct{ Name string }
+					var create struct {
+						Name   string
+						Config struct{ Metadata map[string]string }
+					}
 					if json.NewDecoder(r.Body).Decode(&create) != nil || !strings.HasPrefix(create.Name, "htp-") || name != "" {
 						t.Error("expected one named Machine creation")
 					}
 					name = create.Name
+					marker = create.Config.Metadata["htp_probe"]
+					if marker == "" || marker == name {
+						t.Error("missing independent probe marker")
+					}
 					if tc.name == "cancel during create" {
 						cancel()
 						return
@@ -212,12 +221,16 @@ func TestRecoverUncertainCreate(t *testing.T) {
 					fmt.Fprint(w, strings.ReplaceAll(tc.reply, "%q", fmt.Sprintf("%q", name)))
 				case "GET ":
 					lookups++
+					if r.URL.Query().Get("metadata.htp_probe") != marker {
+						t.Error("missing metadata filter")
+					}
+					config := fmt.Sprintf(`"config":{"metadata":{"htp_probe":%q}}`, marker)
 					if tc.list != "" {
-						fmt.Fprintf(w, tc.list, name)
+						fmt.Fprint(w, strings.NewReplacer("$name", name, "$config", config).Replace(tc.list))
 					} else if tc.name == "missing ID" && lookups == 1 {
-						fmt.Fprint(w, `[{"name":"another","id":"def"}]`)
+						fmt.Fprint(w, `[]`)
 					} else {
-						fmt.Fprintf(w, `[{"name":"another","id":"def"},{"name":%q,"id":"owned"}]`, name)
+						fmt.Fprintf(w, `[{"name":%q,"id":"owned",%s}]`, name, config)
 					}
 				case "DELETE /owned":
 					deletes++
