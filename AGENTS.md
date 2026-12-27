@@ -38,6 +38,29 @@ the core measurement loop.
   when a workflow is misleading. Propose larger changes with a concrete
   reason and next step.
 
+## Pull requests
+
+Write every PR title in the repository's Conventional Commits format
+(`type: [area] summary`), for example `fix: [fly] resolve the Dockerfile path`.
+Use lowercase prose and preserve the case of technical names. Keep the
+full title, including the type and area, in stack links.
+
+Use the `de-sw-prs` skill when drafting, editing or reviewing PR titles,
+descriptions and stack navigation. Follow its `de-writing` guidance and
+independent review process.
+
+Check the diff against the intended base. Use these sections for htp PRs
+whether or not the skills are installed. Omit empty sections.
+
+- Start with `### summary`. Explain in first person what changed and why.
+- Use `### context` when prior behavior, a constraint or a tradeoff helps
+  reviewers understand the change. Give that background its own section
+  even on small fixes and documentation PRs.
+- Use `### tests` whenever you ran checks. Describe what you verified,
+  the results and any significant limits. Documentation checks count.
+- For stacked PRs, end with `### stack`. Verify the full review order,
+  links, merge states and current PR marker against GitHub.
+
 ## Commits and session logs
 
 Use Conventional Commits. Prefer `type: [area] summary` with a lowercase
