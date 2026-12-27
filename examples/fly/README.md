@@ -15,7 +15,9 @@ writes to stdout and has no results endpoint.
 go run ./examples/fly https://edede.com/ --regions all --dry-run
 ```
 
-The dry run contacts neither Fly nor the target. With the default settings,
+The dry run contacts neither Fly nor the target. It checks the URL with the
+same rules as htp. Use ports from 1 to 65535 and encode spaces in query
+strings as `%20` or `+`. With the default settings,
 the plan covers six locations, five GETs per location and a 250 ms pause
 between GETs. Each request has a five-second timeout.
 

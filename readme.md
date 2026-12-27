@@ -75,6 +75,12 @@ Explicit count and duration limits must be positive in every command.
 | `--compression` | Enables Go's automatic gzip negotiation and decompression. |
 | `--tag-param KEY` | Opts into a per-request sequence in the query, replacing KEY. This changes cache keys. Leave it off for normal CDN comparisons. |
 
+Use ports from 1 to 65535. Encode query spaces as `%20` or `+`.
+Supply at most one `Host` override (a hostname or bracketed IPv6 address
+with an optional port) and one `User-Agent`. htp sets the body length.
+An explicit `Content-Length` must be a single decimal value matching the
+body size in bytes. htp rejects `Transfer-Encoding` and `Trailer` overrides.
+
 For direct requests `-d` means data. For bench, loadtest and compare it means
 duration. Use `--data` for an unambiguous body. HTTP clients follow up to
 nine redirects. A redirect or protocol-level retry can generate extra network
@@ -98,6 +104,8 @@ individual deadlines. Interrupting the process cancels active requests.
   Warm-ups and comparison rounds also repeat writes. Use disposable test data.
 - `compare` validates both request templates before sending any warm-ups
   or measured requests. It uses the bench defaults for each side.
+  Labels keep the host and path but omit credentials, queries and fragments.
+  Use left and right positions to distinguish query-only variants.
   `--rounds 2` runs A, B, B, A.
   Each run gets its own pool. Counts, wall times and histograms are merged per side.
   Deltas are right minus left, with a null delta if either side has no successes.

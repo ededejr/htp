@@ -131,6 +131,27 @@ func TestRejectInvalidLoadOptions(t *testing.T) {
 	}
 }
 
+func TestCompareKeepsPrivateInputOutOfLabels(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.RawQuery != "key=private%20value" || r.URL.EscapedPath() != "/a%2Fb" {
+			t.Errorf("request changed: %s", r.RequestURI)
+		}
+		if _, _, ok := r.BasicAuth(); ok {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	defer server.Close()
+	label := server.URL + "/a%2Fb"
+	left := label + "?key=private%20value#private"
+	right := strings.Replace(left, "://", "://private:private@", 1)
+	for _, jsonFlag := range []string{"--json", "--json=false"} {
+		out, stderr, err := invoke("compare", left, right, "-n", "1", jsonFlag, "-v")
+		if !errors.Is(err, errMeasurements) || strings.Count(out, label) != 2 || strings.Contains(out+stderr, "private") {
+			t.Errorf("stdout %q, stderr %q, error %v", out, stderr, err)
+		}
+	}
+}
+
 func TestRejectInvalidPlansBeforeSendingWrites(t *testing.T) {
 	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -144,6 +165,17 @@ func TestRejectInvalidPlansBeforeSendingWrites(t *testing.T) {
 		{"bench", server.URL, "-n", "0", "-d", "10ms", "-c", "1", "--rate", "1"},
 		{"loadtest", server.URL, "-n", "1", "--duration", "0s"},
 		{"compare", server.URL, server.URL + "?bad=%zz", "--tag-param", "seq", "--warmup", "1", "-n", "2"},
+		{"compare", server.URL, "http://127.0.0.1:65536", "--rounds", "2", "--warmup", "1", "-n", "2"},
+		{"compare", server.URL, server.URL + "?q=two words", "--warmup", "1", "-n", "1"},
+		{"compare", server.URL, server.URL + "?q=two words", "--tag-param", "q", "-n", "1"},
+		{server.URL, "-H", "Host: https://example.invalid"},
+		{server.URL, "-H", "Host:"},
+		{server.URL, "-H", "Host: example.invalid", "-H", "host: example.invalid"},
+		{server.URL, "-H", "X-Test: value\r"},
+		{server.URL, "-H", "Content-Length: 3"},
+		{server.URL, "-H", "Transfer-Encoding: chunked"},
+		{server.URL, "-H", "Trailer: X-Test"},
+		{server.URL, "-H", "User-Agent: first", "-H", "user-agent: second"},
 	} {
 		args = append(args, "--data", "{}", "--json")
 		out, _, err := invoke(args...)
