@@ -42,6 +42,7 @@ func TestDryRunAndValidation(t *testing.T) {
 		{target, "--dry-run", "--local", "--regions", "iad"},
 		{"https://user:secret@example.com", "--dry-run"},
 		{target + ":65536", "--dry-run"},
+		{target + "/?q=" + strings.Repeat("&", 22000), "--dry-run"},
 		{target + "?q=two words", "--dry-run"},
 	} {
 		if out, _, err := invoke(args...); err == nil || out != "" {

@@ -145,8 +145,11 @@ func (p Plan) Validate() error {
 	if p.Private() {
 		return p.validatePrivate()
 	}
-	if len(p.Target) >= 128<<10 {
-		return errors.New("target must be shorter than 128 KiB")
+	// The legacy form is one environment string. Account for escaping,
+	// the key and the terminating NUL on Linux amd64.
+	data, err := json.Marshal(p)
+	if err != nil || len("HTP_PLAN=")+len(data)+1 > 128<<10 {
+		return errors.New("encoded HTP_PLAN exceeds 128 KiB")
 	}
 	u, err := url.Parse(p.Target)
 	if err != nil || u.User != nil || u.Fragment != "" {

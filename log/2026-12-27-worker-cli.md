@@ -17,6 +17,7 @@
   on timeout or overflow and keeps reports that exit 2.
 - HTP_MAX_OUTPUT_BYTES bounds both streams. The CLI checks large fields
   before encoding each sample and exits 3 on overflow.
+- Check the encoded environment entry for a single URL before launch.
 
 ### Verification
 - A missing-PATH regression sent requests before the fix and none after it.
