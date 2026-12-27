@@ -130,7 +130,27 @@ func TestStopBeforeRetainingOversizedResults(t *testing.T) {
 	defer target.Close()
 	p := Plan{Target: target.URL, Protocol: "auto", Timeout: time.Second, Count: 5}
 	data, err := p.MeasureJSON(t.Context())
-	if err == nil || !strings.Contains(err.Error(), "2 MiB") || data != nil || attempts.Load() != 2 {
+	if !errors.Is(err, ErrResultsTooLarge) || data != nil || attempts.Load() != 2 {
 		t.Fatalf("expected to stop on second sample, got %d attempts, %d bytes, %v", attempts.Load(), len(data), err)
+	}
+}
+
+func TestResultBudgetIncludesJSONEscaping(t *testing.T) {
+	// An ampersand costs six bytes in the JSON Lines batch.
+	for _, n := range []int{MaxResultBytes/6 - 100, MaxResultBytes/6 + 1} {
+		header := strings.Repeat("&", n)
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("CF-Cache-Status", header)
+		}))
+		p := Plan{Target: target.URL, Protocol: "auto", Timeout: time.Second, Count: 1}
+		batch, err := p.Measure(t.Context(), "local")
+		target.Close()
+		if n*6 > MaxResultBytes {
+			if !errors.Is(err, ErrResultsTooLarge) || len(batch.Samples) != 0 {
+				t.Fatalf("expected an oversized batch, got %d samples, %v", len(batch.Samples), err)
+			}
+		} else if err != nil || len(batch.Samples) != 1 || batch.Samples[0].CacheStatus != header {
+			t.Fatalf("lost a valid cache header: %v", err)
+		}
 	}
 }

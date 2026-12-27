@@ -23,7 +23,9 @@ To check the report format on this computer, run the following command. It
 makes three real requests from here without creating a Machine. Local and
 remote runs share a 2 MiB limit on the encoded batch for each region. If
 the local batch exceeds this limit, the compiled controller exits 1 and
-writes a diagnostic to stderr without a report.
+writes a diagnostic to stderr without a report. Both modes skip encoding
+a sample when its raw strings already exceed the remaining budget. The
+limit applies to the encoded batch, including JSON escaping and newlines.
 
 ```sh
 go run ./examples/fly https://edede.com/ --local --fresh -n 3 --json

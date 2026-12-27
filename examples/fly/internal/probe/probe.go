@@ -195,6 +195,13 @@ func (p Plan) MeasureJSON(ctx context.Context) ([]byte, error) {
 		}
 		sample := client.Do(ctx, i+1, nil)
 		sample.Headers = nil
+		// Encoder buffers a whole record before writing. JSON escaping can
+		// expand these strings but never shorten them. Keep the exact check
+		// below for records that only exceed the budget after encoding.
+		rawBytes := len(sample.URL) + len(sample.CFRay) + len(sample.CacheStatus) + len(sample.ErrorDetail)
+		if rawBytes > MaxResultBytes-data.Len() {
+			return nil, ErrResultsTooLarge
+		}
 		if err := enc.Encode(sample); err != nil {
 			return nil, err
 		}
