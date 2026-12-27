@@ -38,3 +38,5 @@
 - Checked the documented Machines API filter and deletion response.
   A replacement with the same name and a different marker cannot authorize
   deletion. Preserve a definitive create rejection during cancellation.
+- The create and list responses use the same identity check. A missing or
+  contradictory marker on creation permits only a fresh lookup for cleanup.

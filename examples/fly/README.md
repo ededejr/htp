@@ -114,7 +114,7 @@ HTTP library logs that can include response bytes. It still reports the
 failed operation, HTTP status when available and cleanup failures.
 
 The controller gives each probe a random `htp-` name and an independent
-`htp_probe` metadata value. It checks the name and Machine ID before launch.
+`htp_probe` metadata value. It checks the name, metadata and ID before launch.
 If the reply is lost or ambiguous, the controller reports the failed create
 and looks up the metadata for cleanup only. It never repeats the create or
 starts a recovered Machine. It retries an empty list and requests forced
