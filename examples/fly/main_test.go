@@ -50,7 +50,8 @@ func TestDryRunAndValidation(t *testing.T) {
 // Run the actual image entrypoint locally, including the CLI's exit codes.
 type testRunner struct{ binary string }
 
-func (r testRunner) Run(ctx context.Context, region string, argv []string) ([]byte, error) {
+func (r testRunner) Run(ctx context.Context, region string, plan probe.Plan) ([]byte, error) {
+	argv := plan.Command()
 	switch region {
 	case "fra":
 		return nil, errors.New("no capacity")

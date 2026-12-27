@@ -28,9 +28,10 @@ A normal container measures from its own host.
    requests sequential within each region and bound cross-region parallelism.
    Fit per-request timeouts and pauses inside the plan budget.
 2. The [Fly client](../../../examples/fly/internal/fly/client.go) checks
-   actual placement, waits for startup and executes the command. Preserve
-   its independent deletion timeout on cancellation and the finite Machine
-   lifetime if the controller disconnects.
+   placement before starting the command as the main process. Check the
+   exit event and [per-Machine logs](../../../examples/fly/internal/fly/logs.go)
+   after auto-destruction. Retry delayed reads without replaying the probe.
+   Preserve the separate cleanup deadline on cancellation.
 3. `decodeBatch` requires exactly one valid JSON line per attempt, including
    `status`, `bytes` and `reused` even when zero or false. Keep complete
    batches on exit 2 or a separate cleanup error. Report placement failures
