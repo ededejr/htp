@@ -494,7 +494,9 @@ func TestClientRejectsDowngradeAtEveryHop(t *testing.T) {
 		http.Redirect(w, r, plain.URL+"?secret", http.StatusTemporaryRedirect)
 	}))
 	defer secure.Close()
-	c := testClient(t, secure.URL, RequestOptions{
+	// A different spelling of the same effective port keeps the origin.
+	target := strings.Replace(secure.URL, "127.0.0.1:", "127.0.0.1:0", 1)
+	c := testClient(t, target, RequestOptions{
 		Body: "payload", Headers: http.Header{"Authorization": {"Bearer token"}, "Host": {"override.test"}},
 	})
 	c.transport.TLSClientConfig.RootCAs = secure.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
@@ -547,6 +549,25 @@ func TestClientDirectBypassDoesNotSendProxyHeaders(t *testing.T) {
 	}})
 	if s := c.Do(t.Context(), 1, nil); !s.OK() {
 		t.Fatal(s)
+	}
+}
+
+func TestClientProxyIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		first, next string
+		match       bool
+	}{
+		{"http://PROXY.test", "http://proxy.test:080", true},
+		{"http://σ.test", "http://ς.test", false}, // Distinct DNS names despite Unicode case folding.
+		{"http://[fe80::1%25en0]", "http://[fe80::1%25EN0]", false},
+	} {
+		first, _ := url.Parse(tc.first)
+		next, _ := url.Parse(tc.next)
+		auth := proxyAuth{proxy: first, header: http.Header{"Proxy-Authorization": {"private"}}}
+		h, err := auth.connectHeader(t.Context(), next, "example.test:443")
+		if err != nil || (h.Get("Proxy-Authorization") != "") != tc.match {
+			t.Errorf("unexpected credentials for %s to %s", tc.first, tc.next)
+		}
 	}
 }
 
