@@ -3,7 +3,8 @@ package probe
 import (
 	"context"
 	"errors"
-	"slices"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -13,17 +14,18 @@ import (
 const success = `{"startedAt":"2026-12-27T01:02:03Z","url":"https://example.invalid/","status":200,"protocol":"HTTP/2.0","bytes":42,"reused":false,"firstByteNs":5000000,"totalNs":10000000}`
 
 type sampleRunner struct {
-	command []string
-	region  string
+	plan   Plan
+	region string
 }
 
-func (r *sampleRunner) Run(_ context.Context, region string, p Plan) ([]byte, error) {
-	r.command, r.region = p.Command(), region
+func (r *sampleRunner) Run(_ context.Context, region string, p Plan) (Batch, error) {
+	r.plan, r.region = p, region
 	const timeout = `{"startedAt":"2026-12-27T01:02:03.250Z","url":"https://example.invalid/","status":0,"bytes":0,"reused":false,"totalNs":500000000,"error":"timeout"}`
-	return []byte(success + "\n" + timeout + "\n"), errors.New("cleanup failed")
+	b, err := DecodeBatch([]byte(success+"\n"+timeout+"\n"), region, p.Count)
+	return b, errors.Join(err, errors.New("cleanup failed"))
 }
 
-func TestRunUsesHTPRequestFlagsAndKeepsMeasurementsOnCleanupError(t *testing.T) {
+func TestRunPassesCompletePlanAndKeepsMeasurementsOnCleanupError(t *testing.T) {
 	p := Plan{
 		Target: "https://example.invalid/?a=1&b=two%20words", Protocol: "h2", Count: 2,
 		Timeout: 500 * time.Millisecond, Interval: 200 * time.Millisecond, Fresh: true, Compression: true,
@@ -33,10 +35,8 @@ func TestRunUsesHTPRequestFlagsAndKeepsMeasurementsOnCleanupError(t *testing.T) 
 	if err != nil || len(rows) != 1 {
 		t.Fatalf("got rows %+v, error %v", rows, err)
 	}
-	want := []string{"/htp", p.Target, "--count", "2", "--json", "--interval", "200ms",
-		"--timeout", "500ms", "--protocol", "h2", "--fresh", "--compression"}
-	if runner.region != "iad" || !slices.Equal(runner.command, want) {
-		t.Fatalf("unexpected invocation in %q: %q", runner.region, runner.command)
+	if runner.region != "iad" || runner.plan != p {
+		t.Fatalf("unexpected invocation: %+v", runner)
 	}
 	got := rows[0]
 	if got.Region != "iad" || got.Elapsed != 750*time.Millisecond || len(got.Samples) != 2 ||
@@ -58,14 +58,14 @@ func TestRejectMalformedProbeOutput(t *testing.T) {
 		"phase exceeds total": strings.Replace(success, `"totalNs":10000000`, `"totalNs":20`, 1),
 		"impossible duration": strings.Replace(success, `"totalNs":10000000`, `"totalNs":9223372036854775807`, 1),
 	} {
-		if _, err := decodeBatch([]byte(output), "iad", 1); err == nil {
+		if _, err := DecodeBatch([]byte(output), "iad", 1); err == nil {
 			t.Errorf("%s was accepted", name)
 		}
 	}
-	if _, err := decodeBatch([]byte(success+"\n"+success), "iad", 2); err == nil {
+	if _, err := DecodeBatch([]byte(success+"\n"+success), "iad", 2); err == nil {
 		t.Error("accepted overlapping samples")
 	}
-	if _, err := decodeBatch([]byte(success), "iad", 2); err == nil {
+	if _, err := DecodeBatch([]byte(success), "iad", 2); err == nil {
 		t.Error("accepted fewer samples than requested")
 	}
 }
@@ -75,12 +75,12 @@ type blockedRunner struct {
 	started chan struct{}
 }
 
-func (r *blockedRunner) Run(ctx context.Context, _ string, _ Plan) ([]byte, error) {
+func (r *blockedRunner) Run(ctx context.Context, _ string, _ Plan) (Batch, error) {
 	r.active.Add(1)
 	defer r.active.Add(-1)
 	r.started <- struct{}{}
 	<-ctx.Done()
-	return nil, ctx.Err()
+	return Batch{}, ctx.Err()
 }
 
 func TestRunCancelsInFlightAndSkipsQueuedRegions(t *testing.T) {
@@ -118,5 +118,19 @@ func TestRunCancelsInFlightAndSkipsQueuedRegions(t *testing.T) {
 	}
 	if runner.active.Load() != 0 || len(runner.started) > 0 {
 		t.Fatal("did not join active jobs or started queued jobs")
+	}
+}
+
+func TestStopBeforeRetainingOversizedResults(t *testing.T) {
+	var attempts atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		w.Header().Set("CF-Ray", strings.Repeat("a", MaxResultBytes/2))
+	}))
+	defer target.Close()
+	p := Plan{Target: target.URL, Protocol: "auto", Timeout: time.Second, Count: 5}
+	data, err := p.MeasureJSON(t.Context())
+	if err == nil || !strings.Contains(err.Error(), "2 MiB") || data != nil || attempts.Load() != 2 {
+		t.Fatalf("expected to stop on second sample, got %d attempts, %d bytes, %v", attempts.Load(), len(data), err)
 	}
 }
