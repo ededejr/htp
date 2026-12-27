@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"os"
 	"os/signal"
 	"strings"
@@ -44,24 +45,28 @@ func main() {
 }
 
 type globalReport struct {
-	Plan     probe.Plan     `json:"plan"`
-	Regions  []string       `json:"regions"`
-	Parallel int            `json:"parallel"`
-	DryRun   bool           `json:"dryRun"`
-	Results  []probe.Result `json:"results,omitempty"`
+	Operation  string         `json:"operation,omitempty"`
+	RouteCount int            `json:"routeCount,omitempty"`
+	Plan       probe.Plan     `json:"plan"`
+	Regions    []string       `json:"regions"`
+	Parallel   int            `json:"parallel"`
+	DryRun     bool           `json:"dryRun"`
+	Results    []probe.Result `json:"results,omitempty"`
 }
 
 func newCommand() *cobra.Command {
 	var report globalReport
-	var locations, app, image string
+	var locations, app, image, urls string
+	var passes int
+	var rate float64
 	var local, asJSON bool
 	p := &report.Plan
 	cmd := &cobra.Command{
-		Use:           "fly [url | -- htp-arguments...]",
+		Use:           "fly [url | --urls file | -- htp-arguments...]",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Short:         "Run htp measurements from disposable Fly Machines or this computer",
-		Example:       "  go run ./examples/fly https://edede.com --regions all --dry-run\n  go run ./examples/fly https://edede.com --local --json\n  go run ./examples/fly https://edede.com --regions iad,fra,nrt --app my-probes --image registry.fly.io/my-probes:worker-v1\n  go run ./examples/fly --dry-run -- bench https://example.org -n 10",
+		Example:       "  go run ./examples/fly https://edede.com --regions all --dry-run\n  go run ./examples/fly https://edede.com --local --json\n  go run ./examples/fly https://edede.com --regions iad,fra,nrt --app my-probes --image registry.fly.io/my-probes:worker-v1\n  go run ./examples/fly --dry-run -- bench https://example.org -n 10\n  go run ./examples/fly --local --urls urls.txt --passes 3 --rate 5",
 
 		RunE: func(cmd *cobra.Command, args []string) error {
 			f := cmd.Flags()
@@ -73,14 +78,24 @@ func newCommand() *cobra.Command {
 				}
 				return false
 			}
-			if dash := cmd.ArgsLenAtDash(); dash >= 0 {
-				if dash != 0 || len(args) == 0 || changed("count", "timeout", "interval", "protocol", "fresh", "compression") {
+			switch dash := cmd.ArgsLenAtDash(); {
+			case dash >= 0:
+				if dash != 0 || len(args) == 0 || changed("count", "timeout", "interval", "protocol", "fresh", "compression", "urls", "passes", "rate", "seed") {
 					return errors.New("use only controller flags before -- and an htp command after it")
 				}
 				*p = probe.Plan{Args: args}
-			} else {
-				if len(args) != 1 {
-					return errors.New("provide a URL or -- followed by htp arguments")
+			case f.Changed("urls"):
+				if len(args) > 0 || changed("count", "interval") {
+					return errors.New("use --urls with --passes and --rate instead of a target, --count or --interval")
+				}
+				if err := readRoutes(p, urls, passes, rate); err != nil {
+					return err
+				}
+				report.RouteCount = len(p.Routes)
+				report.Operation = "routes"
+			default:
+				if len(args) != 1 || changed("passes", "rate", "seed") {
+					return errors.New("provide a URL, --urls file or -- followed by htp arguments")
 				}
 				p.Target = args[0]
 			}
@@ -152,6 +167,10 @@ func newCommand() *cobra.Command {
 		},
 	}
 	f := cmd.Flags()
+	f.StringVar(&urls, "urls", "", "File of same-origin GET URLs, one per line")
+	f.IntVar(&passes, "passes", 1, "Complete passes over --urls per region")
+	f.Float64Var(&rate, "rate", 5, "Maximum GET starts per second per region for --urls")
+	f.Uint64Var(&p.Seed, "seed", 0, "Shuffle each --urls pass per region (zero preserves file order)")
 	f.StringVar(&locations, "regions", "all", "Comma-separated Fly codes or all (sjc,iad,lhr,fra,sin,nrt)")
 	f.StringVar(&app, "app", os.Getenv("HTP_FLY_APP"), "Dedicated probe app (HTP_FLY_APP)")
 	f.StringVar(&image, "image", os.Getenv("HTP_FLY_IMAGE"), "Trusted /htp-worker image (HTP_FLY_IMAGE)")
@@ -168,9 +187,39 @@ func newCommand() *cobra.Command {
 	return cmd
 }
 
+func readRoutes(p *probe.Plan, path string, passes int, rate float64) error {
+	if rate <= 0 || math.IsNaN(rate) || rate > 1e9 || rate < 1.0/900 {
+		return errors.New("invalid route rate")
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, probe.MaxPlanBytes+1))
+	if err != nil {
+		return err
+	}
+	if len(data) > probe.MaxPlanBytes {
+		return errors.New("URL list exceeds 256 KiB")
+	}
+	for line := range strings.Lines(string(data)) {
+		if target := strings.TrimSpace(line); target != "" {
+			p.Routes = append(p.Routes, target)
+		}
+	}
+	if len(p.Routes) == 0 || passes < 1 || passes > probe.MaxRouteRequests/len(p.Routes) {
+		return fmt.Errorf("provide 1 to %d total route requests per region", probe.MaxRouteRequests)
+	}
+	p.Count = len(p.Routes) * passes
+	p.Interval = time.Duration(math.Ceil(float64(time.Second) / rate))
+	return nil
+}
+
 func (report globalReport) write(out, diag io.Writer, asJSON bool) error {
 	p := report.Plan
 	report.Plan.Args = nil
+	report.Plan.Routes = nil
 	if len(p.Args) > 0 {
 		m, err := cmd.PreviewMeasurement(p.Args)
 		if err != nil {
@@ -208,6 +257,13 @@ func (report globalReport) write(out, diag io.Writer, asJSON bool) error {
 	}
 	if asJSON {
 		return json.NewEncoder(out).Encode(report)
+	}
+	if report.RouteCount > 0 {
+		p.Target = fmt.Sprintf("%d routes × %d passes", report.RouteCount, p.Count/report.RouteCount)
+		if report.DryRun {
+			_, err := fmt.Fprintf(out, "Dry run · GET %s · %d requests each · %d total · starts at least %s apart\nLocations: %s (up to %d at once)\n", p.Target, p.Count, p.Count*len(report.Regions), p.Interval, strings.Join(report.Regions, ", "), report.Parallel)
+			return err
+		}
 	}
 	if report.DryRun {
 		_, err := fmt.Fprintf(out, "Dry run · GET %s\nLocations: %s (up to %d at once)\n%d requests each · %d total · timeout %s · pause %s\nProtocol %s · fresh %t · compression %t\n",

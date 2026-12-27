@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
@@ -154,6 +155,64 @@ func TestRegionalCommandsKeepNativeJSON(t *testing.T) {
 	}
 	if requests.Load() != 9 {
 		t.Fatalf("got %d requests, want 9", requests.Load())
+	}
+}
+
+func TestRoutePassesStayOnOriginAndStopOnThrottle(t *testing.T) {
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		switch r.RequestURI {
+		case "/one":
+			http.Redirect(w, r, "/unplanned", 302)
+		case "/two?q=a%20b":
+			w.WriteHeader(200)
+		case "/stop":
+			w.WriteHeader(429)
+		default:
+			t.Errorf("unexpected request %s", r.RequestURI)
+		}
+	}))
+	defer server.Close()
+	path := filepath.Join(t.TempDir(), "routes.txt")
+	run := func(lines string) globalReport {
+		if err := os.WriteFile(path, []byte(lines), 0600); err != nil {
+			t.Fatal(err)
+		}
+		out, _, err := invoke("--local", "--urls", path, "--rate", "100", "--passes", "2", "--json")
+		var report globalReport
+		if errors.Is(err, errMeasurements) {
+			if json.Unmarshal([]byte(out), &report) != nil || len(report.Results) != 1 {
+				t.Fatalf("bad report %s", out)
+			}
+		} else if err == nil || out != "" {
+			t.Fatalf("expected invalid list or HTTP failure: %v %s", err, out)
+		}
+		return report
+	}
+	for _, bad := range []string{"https://example.invalid/", "http://user@example.invalid/", "bad", server.URL + "/one#fragment"} {
+		run(server.URL + "/one\n" + bad)
+		if hits.Load() != 0 {
+			t.Fatal("contacted target before full validation")
+		}
+	}
+	list := server.URL + "/one\r\n\n" + server.URL + "/two?q=a%20b\n"
+	report := run(list)
+	if len(report.Results) == 0 {
+		t.Fatal("no route results")
+	}
+	r := report.Results[0]
+	if hits.Load() != 4 || r.Successful != 2 || r.HTTPErrors != 2 || r.Reused == nil || r.Reused.Count != 2 || len(r.Samples) != 4 {
+		t.Fatalf("unexpected samples: %+v", r)
+	}
+	for i, s := range r.Samples {
+		if i > 0 && s.StartedAt.Sub(r.Samples[i-1].StartedAt) < 8*time.Millisecond {
+			t.Fatal("route starts were not paced")
+		}
+	}
+	report = run(list + server.URL + "/stop")
+	if len(report.Results) == 0 || len(report.Results[0].Samples) != 3 || hits.Load() != 7 {
+		t.Fatalf("failed to stop at 429: %+v", report)
 	}
 }
 

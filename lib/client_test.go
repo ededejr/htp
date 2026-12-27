@@ -554,7 +554,7 @@ func TestClientRejectsInvalidProxyBeforeSending(t *testing.T) {
 	}))
 	defer source.Close()
 	c, err := newClient(source.URL, RequestOptions{}, 1, func(r *http.Request) (*url.URL, error) {
-		if r.URL.Host == "example.test" {
+		if r.URL.Host == "example.test" || strings.HasPrefix(r.URL.Port(), "0") {
 			return proxy, nil
 		}
 		return nil, nil
@@ -563,6 +563,12 @@ func TestClientRejectsInvalidProxyBeforeSending(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
+	// Equivalent port spellings can select different proxy routes.
+	port := strings.LastIndexByte(source.URL, ':') + 1
+	alternate := source.URL[:port] + "0" + source.URL[port:]
+	if _, err := c.GetRoute(t.Context(), alternate+"/private"); err == nil || strings.Contains(err.Error(), "pass") {
+		t.Errorf("expected a private route proxy error, got %v", err)
+	}
 	if s := c.Do(t.Context(), 1, nil); s.OK() || strings.Contains(s.ErrorDetail, "pass") {
 		t.Errorf("expected a private proxy selection error: %+v", s)
 	}
@@ -785,5 +791,43 @@ func TestClientDeadlineAfterBufferedRead(t *testing.T) {
 	s := c.Do(ctx, 1, waitingWriter(ctx.Done()))
 	if s.OK() || s.Error != "timeout" || s.Status != 200 || s.Bytes != 4 || s.URL != server.URL {
 		t.Fatalf("expected a timed out write with status and byte count: %+v", s)
+	}
+}
+
+func TestGetRouteUsesPreparedHeadersAndOriginalPool(t *testing.T) {
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := hits.Add(1)
+		if r.Header.Get("X-Test") != "initial" || r.Header.Get("Proxy-Authorization") != "" {
+			t.Error("route did not use prepared headers")
+		}
+		if n == 1 {
+			w.Header().Set("Location", "/bad%zz")
+			w.WriteHeader(http.StatusFound)
+			io.WriteString(w, "abc")
+		} else if r.URL.Path != "/original" {
+			t.Error("default target changed")
+		}
+	}))
+	defer server.Close()
+	headers := http.Header{"X-Test": {"initial"}, "Proxy-Authorization": {"proxy-only"}}
+	client, err := NewClient(server.URL+"/original", RequestOptions{Headers: headers}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	headers.Set("X-Test", "later")
+	for _, u := range []string{"https://example.invalid/", "http://user@" + strings.TrimPrefix(server.URL, "http://") + "/"} {
+		if _, err := client.GetRoute(t.Context(), u); err == nil {
+			t.Fatalf("accepted %s", u)
+		}
+	}
+	first, err := client.GetRoute(t.Context(), server.URL+"/first")
+	if err != nil || first.Status != http.StatusFound || first.Error != "" || first.Bytes != 3 || hits.Load() != 1 {
+		t.Fatalf("unexpected redirect result %+v %v", first, err)
+	}
+	second := client.Do(t.Context(), 1, nil)
+	if !second.OK() || !second.Reused || hits.Load() != 2 {
+		t.Fatalf("did not reuse client %+v", second)
 	}
 }

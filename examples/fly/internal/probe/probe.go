@@ -16,9 +16,11 @@ import (
 	"github.com/ededejr/htp/lib"
 )
 
-// Plan describes a single URL or an htp command for local and Fly runs.
+// Plan describes a single URL, a route list or an htp command for local and Fly runs.
 type Plan struct {
 	Args        []string      `json:"args,omitempty"`
+	Routes      []string      `json:"routes,omitempty"`
+	Seed        uint64        `json:"seed,omitempty"`
 	Target      string        `json:"target"`
 	Count       int           `json:"count"`
 	Interval    time.Duration `json:"intervalNs"`
@@ -39,12 +41,18 @@ type Batch struct {
 // DecodeBatch reads one htp --json record per request. The runner has
 // already verified placement, so only it supplies the region.
 func DecodeBatch(data []byte, region string, count int) (Batch, error) {
+	return decodeBatch(data, region, count, 180*time.Second, false)
+}
+
+func decodeBatch(data []byte, region string, count int, limit time.Duration, routes bool) (Batch, error) {
 	if count < 1 {
 		return Batch{}, errors.New("expected at least one probe sample")
 	}
 	samples := make([]lib.Sample, 0, count)
+	var guard routeGuard
+	var stopped bool
 	for line := range bytes.Lines(data) {
-		if len(samples) == count {
+		if stopped || len(samples) == count {
 			return Batch{}, errors.New("too many probe samples")
 		}
 		// These fields can legitimately be zero, but omitting one could
@@ -74,14 +82,12 @@ func DecodeBatch(data []byte, region string, count int) (Batch, error) {
 			}
 		}
 		samples = append(samples, s)
+		stopped = routes && guard.stop(s)
 	}
-	if len(samples) != count {
+	if !stopped && len(samples) != count {
 		return Batch{}, fmt.Errorf("received %d of %d probe samples", len(samples), count)
 	}
-	return measuredBatch(region, samples)
-}
 
-func measuredBatch(region string, samples []lib.Sample) (Batch, error) {
 	var end time.Time
 	for _, s := range samples {
 		if s.StartedAt.Before(end) {
@@ -90,8 +96,7 @@ func measuredBatch(region string, samples []lib.Sample) (Batch, error) {
 		end = s.StartedAt.Add(s.Total)
 	}
 	elapsed := end.Sub(samples[0].StartedAt)
-	// Allow up to 30 seconds of overhead beyond the 150-second plan budget.
-	if elapsed <= 0 || elapsed > 180*time.Second {
+	if elapsed <= 0 || elapsed > limit {
 		return Batch{}, errors.New("invalid probe elapsed time")
 	}
 	return Batch{Region: region, Samples: samples, Elapsed: elapsed}, nil
@@ -181,9 +186,17 @@ func (p Plan) MeasureJSON(ctx context.Context) ([]byte, error) {
 	if p.Private() {
 		ctxWithLimit, cancel := context.WithTimeout(ctx, p.Budget())
 		defer cancel()
-		return p.runCommand(ctxWithLimit)
+		ctx = ctxWithLimit
+		if len(p.Args) > 0 {
+			return p.runCommand(ctx)
+		}
 	}
-	client, err := lib.NewClient(p.Target, lib.RequestOptions{
+	routes := p.orderedRoutes()
+	first := p.Target
+	if len(routes) > 0 {
+		first = routes[0]
+	}
+	client, err := lib.NewClient(first, lib.RequestOptions{
 		Protocol: p.Protocol, Timeout: p.Timeout, Fresh: p.Fresh, Compression: p.Compression,
 	}, 1)
 	if err != nil {
@@ -192,18 +205,33 @@ func (p Plan) MeasureJSON(ctx context.Context) ([]byte, error) {
 	defer client.Close()
 	var data bytes.Buffer
 	enc := json.NewEncoder(&data)
+	var guard routeGuard
+	var next time.Time
 	for i := 0; i < p.Count; i++ {
-		if i > 0 && p.Interval > 0 {
+		pause := p.Interval
+		if len(routes) > 0 {
+			pause = time.Until(next)
+		}
+		if i > 0 && pause > 0 {
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
-			case <-time.After(p.Interval):
+			case <-time.After(pause):
 			}
 		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		sample := client.Do(ctx, i+1, nil)
+		var sample lib.Sample
+		if len(routes) > 0 {
+			sample, err = client.GetRoute(ctx, routes[i])
+			next = time.Now().Add(p.Interval - sample.Total)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			sample = client.Do(ctx, i+1, nil)
+		}
 		sample.Headers = nil
 		if err := checkSampleSize(sample, MaxResultBytes-data.Len()); err != nil {
 			return nil, err
@@ -213,6 +241,9 @@ func (p Plan) MeasureJSON(ctx context.Context) ([]byte, error) {
 		}
 		if data.Len() > MaxResultBytes {
 			return nil, ErrResultsTooLarge
+		}
+		if len(routes) > 0 && guard.stop(sample) {
+			break
 		}
 	}
 	return data.Bytes(), ctx.Err()
@@ -254,7 +285,11 @@ func (p Plan) Run(ctx context.Context, runner Runner, regions []string, parallel
 					results[i] = Result{Requested: region, Error: ctx.Err().Error()}
 					continue
 				}
-				b, err := runner.Run(ctx, region, p)
+				job := p
+				if job.Seed != 0 {
+					job.Seed += uint64(i)
+				}
+				b, err := runner.Run(ctx, region, job)
 				results[i] = b.Result(region)
 				if err != nil {
 					results[i].Error = err.Error()

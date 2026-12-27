@@ -88,6 +88,8 @@ requests in each of two regions without contacting Fly or the site.
 go run ./examples/fly --regions iad,lhr --dry-run -- bench https://edede.com/ -n 20
 ```
 
+To check several pages, give the controller a [list of URLs](examples/fly/README.md#measure-a-list-of-urls).
+
 See the [CLI reference](docs/reference.md) for request options, JSON fields,
 exit codes and how `htp` counts failures.
 

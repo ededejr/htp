@@ -5,7 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
+	"math/rand/v2"
+	"net/url"
+	"slices"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -14,12 +19,13 @@ import (
 )
 
 const (
-	MaxPlanBytes = 256 << 10
-	jobLimit     = 15 * time.Minute
+	MaxPlanBytes     = 256 << 10
+	MaxRouteRequests = 3000
+	jobLimit         = 15 * time.Minute
 )
 
 // Private plans travel over the authenticated tunnel instead of Machine metadata.
-func (p Plan) Private() bool { return p.Args != nil }
+func (p Plan) Private() bool { return p.Args != nil || p.Routes != nil }
 
 // Budget bounds execution separately from placement and result delivery.
 func (p Plan) Budget() time.Duration {
@@ -34,23 +40,47 @@ func (p Plan) validatePrivate() error {
 	if err != nil || len(data) > MaxPlanBytes {
 		return errors.New("regional plan exceeds 256 KiB")
 	}
-	if p.Target != "" {
+	if p.Target != "" || (p.Args != nil && p.Routes != nil) {
 		return errors.New("choose one regional operation")
 	}
-	if p.Count != 0 || p.Fresh || p.Compression || p.Protocol != "" || p.Timeout != 0 || p.Interval != 0 {
-		return errors.New("place htp flags after --")
+	if p.Args != nil {
+		if p.Count != 0 || p.Fresh || p.Compression || p.Protocol != "" || p.Timeout != 0 || p.Interval != 0 || p.Seed != 0 {
+			return errors.New("place htp flags after --")
+		}
+		for _, arg := range p.Args {
+			if !utf8.ValidString(arg) {
+				return errors.New("htp arguments must be valid UTF-8")
+			}
+		}
+		m, err := cmd.PreviewMeasurement(p.Args)
+		if err != nil {
+			// Cobra errors can include complete argument values, including secrets.
+			return errors.New("invalid htp command or options after --")
+		}
+		return checkSchedule(m)
 	}
-	for _, arg := range p.Args {
-		if !utf8.ValidString(arg) {
-			return errors.New("htp arguments must be valid UTF-8")
+	if len(p.Routes) == 0 || p.Count < 1 || p.Count > MaxRouteRequests || p.Count%len(p.Routes) != 0 {
+		return fmt.Errorf("provide whole passes totaling 1 to %d requests per region", MaxRouteRequests)
+	}
+	if p.Timeout <= 0 || p.Timeout > jobLimit || p.Interval <= 0 || p.Interval > jobLimit ||
+		time.Duration(p.Count-1)*p.Interval >= jobLimit {
+		return errors.New("route starts and timeout must fit within 15 minutes per region")
+	}
+	var origin *url.URL
+	for i, target := range p.Routes {
+		u, err := url.Parse(target)
+		if err != nil || !utf8.ValidString(target) || u.User != nil || strings.Contains(target, "#") ||
+			(lib.RequestOptions{Protocol: p.Protocol}).ValidateTarget(target) != nil {
+			return fmt.Errorf("invalid HTTP(S) URL or protocol for route %d", i+1)
+		}
+		if i == 0 {
+			origin = u
+		}
+		if !lib.SameOrigin(origin, u) {
+			return errors.New("all routes must use the same scheme and host")
 		}
 	}
-	m, err := cmd.PreviewMeasurement(p.Args)
-	if err != nil {
-		// Cobra errors can include complete argument values, including secrets.
-		return errors.New("invalid htp command or options after --")
-	}
-	return checkSchedule(m)
+	return nil
 }
 
 // Reject schedules that cannot fit even with instantaneous replies. Compare
@@ -75,6 +105,37 @@ func checkSchedule(m cmd.Measurement) error {
 		return errors.New("htp schedule must fit within 15 minutes per region, including warmup and comparison rounds")
 	}
 	return nil
+}
+
+// Shuffle each pass independently. The controller can reproduce the exact
+// order to verify each URL, even when a failed request has lost its query.
+func (p Plan) orderedRoutes() []string {
+	if len(p.Routes) == 0 {
+		return nil
+	}
+	routes := slices.Repeat(p.Routes, p.Count/len(p.Routes))
+	if p.Seed != 0 {
+		rng := rand.New(rand.NewPCG(p.Seed, 0))
+		for pass := range slices.Chunk(routes, len(p.Routes)) {
+			rng.Shuffle(len(pass), func(i, j int) { pass[i], pass[j] = pass[j], pass[i] })
+		}
+	}
+	return routes
+}
+
+// A partial route list is valid only at the same stop condition on both ends.
+type routeGuard struct{ consecutive int }
+
+func (g *routeGuard) stop(s lib.Sample) bool {
+	if s.Status == 429 || s.Status == 403 {
+		return true
+	}
+	if s.Error != "" || s.Status >= 500 {
+		g.consecutive++
+	} else {
+		g.consecutive = 0
+	}
+	return g.consecutive >= 4
 }
 
 // CommandResult preserves binary output, diagnostics and the CLI failure code.
@@ -143,5 +204,21 @@ func (p Plan) Decode(data []byte, region string) (Batch, error) {
 		}
 		return Batch{Region: region, Command: &CommandResult{*result.ExitCode, result.Stdout, result.Stderr}}, nil
 	}
-	return DecodeBatch(data, region, p.Count)
+	if len(p.Routes) == 0 {
+		return DecodeBatch(data, region, p.Count)
+	}
+	b, err := decodeBatch(data, region, p.Count, jobLimit+30*time.Second, true)
+	if err != nil {
+		return Batch{}, err
+	}
+	for i, raw := range p.orderedRoutes()[:len(b.Samples)] {
+		u, _ := url.Parse(raw)
+		if b.Samples[i].Error != "" {
+			u.RawQuery, u.ForceQuery = "", false
+		}
+		if b.Samples[i].URL != u.String() {
+			return Batch{}, fmt.Errorf("unexpected URL for route sample %d", i+1)
+		}
+	}
+	return b, nil
 }

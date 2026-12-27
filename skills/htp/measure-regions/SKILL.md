@@ -27,7 +27,7 @@ A normal container measures from its own host.
 
 1. `Plan.Run` passes a bounded plan to the Fly client, which sends it
    as JSON in `HTP_PLAN` only for the original single-URL form. Use the
-   authenticated `PUT /plan` for commands. A repeated upload
+   authenticated `PUT /plan` for commands and URL lists. A repeated upload
    must never rerun a command. Local and remote runs
    share `Plan.MeasureJSON` and the 2 MiB batch limit.
 2. The [Fly client](../../../examples/fly/internal/fly/client.go) checks
@@ -38,7 +38,8 @@ A normal container measures from its own host.
    with a separate random token per Machine. Never print the token.
 3. The [controller](../../../examples/fly/internal/fly/pull.go) retries
    interrupted reads without repeating the probe. `Plan.Decode` validates
-   the command output or batch before acknowledgment. Keep verified
+   the command output or batch before acknowledgment. Check each route
+   against the shuffled order and reject unexplained partial batches. Keep verified
    samples on acknowledgment or cleanup errors. Preserve the worker’s
    45-second expiry and the controller’s separate cleanup deadline.
 4. Compare new and reused connections separately. Report sample counts,

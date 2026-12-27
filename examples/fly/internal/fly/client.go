@@ -132,7 +132,7 @@ func (c *Client) Run(ctx context.Context, region string, p probe.Plan) (batch pr
 		"HTP_TOKEN_SHA256": fmt.Sprintf("%x", sha256.Sum256([]byte(key))),
 	}
 	if p.Private() {
-		// Command arguments can contain credentials. Send them only
+		// Arguments and routes can contain credentials. Send them only
 		// through the private tunnel after checking placement.
 		env["HTP_PRIVATE_PLAN"] = "1"
 	} else {
