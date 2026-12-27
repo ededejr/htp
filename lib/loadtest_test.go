@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -220,5 +222,49 @@ func BenchmarkSingleWorkerRecorder(b *testing.B) {
 			recorder.record(Sample{Status: 200, Total: time.Duration(j+1) * time.Millisecond, Bytes: 1024}, MeasureBody)
 		}
 		_ = recorder.snapshot()
+	}
+}
+
+func TestLoadDelayedStartCannotBankPermit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := testClient(t, "http://127.0.0.1/", RequestOptions{})
+		client.transport.DialContext = func(context.Context, string, string) (net.Conn, error) { return nil, errors.New("offline") }
+		var starts []time.Time
+		plan := LoadPlan{Connections: 2, Requests: 2, Rate: 10, OnSample: func(s Sample) { starts = append(starts, s.StartedAt) }}
+		pacer := &requestPacer{interval: 100 * time.Millisecond, timer: time.NewTimer(0)}
+		defer pacer.timer.Stop()
+		time.Sleep(200 * time.Millisecond)
+		snap, _ := plan.runPhase(t.Context(), client, pacer, false)
+		if snap.Failures != 2 || len(starts) != 2 || starts[1].Sub(starts[0]) != 100*time.Millisecond {
+			t.Fatalf("expected two failed attempts 100ms apart: %+v %v", snap, starts)
+		}
+	})
+}
+
+func TestLoadPacingCountsStallsOutsideRequests(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := testClient(t, "http://127.0.0.1/", RequestOptions{})
+		client.transport.DialContext = func(context.Context, string, string) (net.Conn, error) { return nil, errors.New("offline") }
+		plan := LoadPlan{Connections: 1, Duration: 450 * time.Millisecond, Rate: 10,
+			OnSample: func(Sample) { time.Sleep(350 * time.Millisecond) }}
+		pacer := &requestPacer{interval: 100 * time.Millisecond, timer: time.NewTimer(0)}
+		defer pacer.timer.Stop()
+		snap, elapsed := plan.runPhase(t.Context(), client, pacer, false)
+		summary := SummarizeSnapshot(snap, elapsed)
+		if summary.Requests != 2 || summary.Failures != 2 || summary.Pacing == nil ||
+			summary.Pacing.IdealStarts != 5 || summary.Pacing.MaxGapMs != 350 || !strings.Contains(FormatSummary(summary), "2 of 5 possible starts") {
+			t.Fatalf("the 700ms elapsed time includes the last callback: %+v", summary)
+		}
+	})
+}
+
+func TestMergeSnapshotsMixedPacing(t *testing.T) {
+	paced := LoadSnapshot{Requests: 1, Pacing: &Pacing{IdealStarts: 1}}
+	unpaced := LoadSnapshot{Requests: 1}
+	for _, pair := range [][]LoadSnapshot{{paced, unpaced}, {unpaced, paced}} {
+		merged := MergeSnapshots(pair)
+		if merged.Requests != 2 || merged.Pacing != nil {
+			t.Fatalf("unpaced starts have no schedule: %+v", merged)
+		}
 	}
 }

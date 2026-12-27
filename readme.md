@@ -112,7 +112,8 @@ individual deadlines. Interrupting the process cancels active requests.
   requests per worker on fixed budgets. Set it explicitly for comparisons across machines.
 - `--rate` paces starts across the entire worker pool. Zero disables pacing.
   A slow server can reduce the achieved rate. Missed starts do not accumulate
-  into a burst when the server catches up.
+  into a burst when the server catches up. This limits when workers can start
+  attempts. Network requests can still arrive close together.
 - `--warmup N` runs N extra requests on the same pool before each measured run.
   They do not enter the measured duration, counts, failures or latency distribution.
   Warm-ups and comparison rounds also repeat writes. Use disposable test data.
@@ -135,13 +136,30 @@ still appears in the status counts. A completed 503 is an HTTP failure.
 `successesPerSecond` counts completed successes. A run with no successes
 has `latency: null`.
 
+For a paced run, compare `requests` with `pacing.idealStarts`. The latter
+counts how many attempts could start at the requested rate within the limits,
+including the first immediate start. Failures still count as attempts.
+`pacing.maxGapMs` gives the longest gap between consecutive starts in a run.
+It's absent without a pair. Comparisons sum the possible starts and keep the
+largest gap within a round. A stall can lower the start count even when p99
+looks good.
+
+The timeout covers draining, decoding and writing the response. A blocked
+output writer can delay return. If it finishes after the deadline, htp records
+a timeout and keeps the status and byte count.
+
 `--measure headers` times the first response byte. `--measure body` times the
 complete body. Both drain the response, so a slow download affects throughput.
 First byte can include an informational response such as 103 Early Hints.
 On a 101 protocol switch, htp closes the upgraded connection and records
 an HTTP failure. Timings include redirects. DNS, TCP, TLS and reuse describe the
-final hop. Missing phase timings were unobserved. When `viaProxy` is true,
-the connected peer can be the proxy. Byte counts reflect data delivered to
+final hop. A socket is fresh on first acquisition, even if another request
+started its dial. A warm-up or failed request can use it first. Setup timings
+are omitted when htp cannot tie them to that attempt, including when it
+borrows a socket or retries on another one. Strict HTTP/2 through an HTTPS
+proxy uses Go's reuse flag and omits setup timings. `viaProxy` records the
+selected route even if setup fails before a connection is acquired.
+The connected peer can be the proxy. Byte counts reflect data delivered to
 the reader after any transparent decompression, excluding headers.
 
 Sample durations use nanoseconds (`firstByteNs`, `totalNs`). Summaries use
