@@ -130,3 +130,25 @@ func TestRejectInvalidLoadOptions(t *testing.T) {
 		}
 	}
 }
+
+func TestRejectInvalidPlansBeforeSendingWrites(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	for _, args := range [][]string{
+		{server.URL, "--count", "0"},
+		{server.URL, "--duration", "0s"},
+		{"bench", server.URL, "-n", "0", "-d", "10ms", "-c", "1", "--rate", "1"},
+		{"loadtest", server.URL, "-n", "1", "--duration", "0s"},
+		{"compare", server.URL, server.URL + "?bad=%zz", "--tag-param", "seq", "--warmup", "1", "-n", "2"},
+	} {
+		args = append(args, "--data", "{}", "--json")
+		out, _, err := invoke(args...)
+		if got := requests.Swap(0); err == nil || errors.Is(err, errMeasurements) || got != 0 || out != "" {
+			t.Errorf("%v: got %d requests, stdout %q, error %v", args, got, out, err)
+		}
+	}
+}

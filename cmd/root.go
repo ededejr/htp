@@ -26,6 +26,9 @@ func newRootCommand() *cobra.Command {
 			if len(args) == 0 {
 				return cmd.Help()
 			}
+			if err := validateLimits(cmd, "count", opts.Count, opts.Duration); err != nil {
+				return err
+			}
 			cfg, err := buildRequestConfig(args[0], opts)
 			if err != nil {
 				return err
@@ -39,8 +42,8 @@ func newRootCommand() *cobra.Command {
 	flags := root.Flags()
 	flags.BoolVar(&opts.Trace, "trace", false, "Show connection, first-byte and total timings")
 	flags.DurationVar(&opts.Interval, "interval", 0, "Pause between requests")
-	flags.DurationVar(&opts.Duration, "duration", 0, "Issue sequential requests for this long")
-	flags.IntVarP(&opts.Count, "count", "n", 0, "Number of sequential requests")
+	flags.DurationVar(&opts.Duration, "duration", 0, "Issue sequential requests for a positive duration")
+	flags.IntVarP(&opts.Count, "count", "n", 0, "Positive number of sequential requests")
 	root.AddCommand(newBenchCommand(), newLoadCommand(), newCompareCommand())
 	return root
 }

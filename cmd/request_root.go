@@ -49,6 +49,18 @@ func addRequestFlags(cmd *cobra.Command, opts *requestOptions, direct bool) {
 	f.BoolVar(&opts.JSON, "json", false, "Emit JSON (one object per request for direct requests)")
 }
 
+// Zero means "unspecified" internally. Never turn an explicit zero into
+// a default workload, particularly when it would issue writes.
+func validateLimits(cmd *cobra.Command, countFlag string, count int, duration time.Duration) error {
+	if cmd.Flags().Changed(countFlag) && count <= 0 {
+		return fmt.Errorf("--%s must be positive", countFlag)
+	}
+	if cmd.Flags().Changed("duration") && duration <= 0 {
+		return fmt.Errorf("--duration must be positive")
+	}
+	return nil
+}
+
 func buildRequestConfig(target string, opts requestOptions) (requestConfig, error) {
 	if opts.Count < 0 || opts.Duration < 0 || opts.Interval < 0 {
 		return requestConfig{}, fmt.Errorf("count, duration and interval must be nonnegative")
