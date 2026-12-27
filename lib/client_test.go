@@ -476,6 +476,32 @@ func TestClientRedirectAcrossOrigins(t *testing.T) {
 	}
 }
 
+func TestClientSameIPv6Origin(t *testing.T) {
+	// Use a local forward proxy so the fixture also works on IPv4-only hosts.
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" {
+			http.Redirect(w, r, "http://[::1]/next", http.StatusTemporaryRedirect)
+			return
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil || string(body) != "payload" || r.Header.Get("Authorization") != "Bearer token" || r.Header.Get("Cookie") != "id=1" {
+			t.Error("lost the body or credentials across equivalent IPv6 addresses")
+		}
+	}))
+	defer proxy.Close()
+	u, _ := url.Parse(proxy.URL)
+	c, err := newClient("http://[0:0:0:0:0:0:0:1]/", RequestOptions{
+		Body: "payload", Headers: http.Header{"Authorization": {"Bearer token"}, "Cookie": {"id=1"}},
+	}, 1, http.ProxyURL(u))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if s := c.Do(t.Context(), 1, nil); !s.OK() || s.URL != "http://[::1]/next" {
+		t.Fatalf("expected same-origin replay: %+v", s)
+	}
+}
+
 func TestClientRejectsDowngradeAtEveryHop(t *testing.T) {
 	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Error("redirect sent an additional request over cleartext")
