@@ -9,6 +9,25 @@ read the [shared principles](skills/htp/references/principles.md) once. Run
 commands from the repository root. For historical decisions, search recent
 files in [log/](log/) and confirm the behavior against the current code.
 
+## Engineering skills
+
+Read and use the relevant skills in `~/.codex/skills` for htp PRs. Open
+each applicable `<skill>/SKILL.md` and follow its references.
+
+- Use `de-sw-engineering` before choosing an approach. Trace the change
+  from the command to the measurement and its consumer. Read its testing
+  guide before changing or reviewing tests.
+- Use `de-sw-code-style` and its `references/go.md` when writing or
+  reviewing Go. Keep command wiring thin. Make ownership of cancellation,
+  cleanup and partial results clear.
+- Use `de-sw-code-review` for technical review before handing off a PR.
+  Check the full diff against the intended base, follow the skill's
+  independent review rounds and verify fixes against the current revision.
+  Report the checks you ran and any gaps.
+
+If a skill is unavailable, say which one and follow the repository guidance
+below. Keep the htp workflows and before-push checks in either case.
+
 ## Where changes belong
 
 `htp` measures HTTP requests. A single invocation runs where the process
