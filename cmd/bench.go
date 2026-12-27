@@ -5,35 +5,22 @@ import (
 	"github.com/spf13/cobra"
 )
 
-var benchFlags loadCmdFlags
-
-func init() {
-	addLoadFlags(benchCmd, &benchFlags, loadCmdDefaults{
-		DefaultDuration: benchmarkDefaultDuration,
-		DefaultMeasure:  lib.MeasureHeaders,
-	})
-	rootCmd.AddCommand(benchCmd)
+func newBenchCommand() *cobra.Command {
+	return newBenchmark("bench", "Measure first-byte latency for 10s by default", lib.MeasureHeaders)
 }
 
-var benchCmd = &cobra.Command{
-	Use:   "bench [url]",
-	Short: "Run an opinionated HTTP benchmark against an endpoint",
-	Long:  "Run an opinionated HTTP benchmark against an endpoint.",
-	Args:  cobra.ExactArgs(1),
-	RunE: func(cmd *cobra.Command, args []string) error {
-		plan, err := buildLoadPlan(args[0], benchFlags, loadCmdDefaults{
-			DefaultDuration: benchmarkDefaultDuration,
-			DefaultMeasure:  lib.MeasureHeaders,
-		})
-		if err != nil {
-			return err
-		}
-
-		_, summary, err := runAndSummarize(plan)
-		if err != nil {
-			return err
-		}
-
-		return printSummary(summary, benchFlags.JSON)
-	},
+func newBenchmark(name, description string, mode lib.MeasureMode) *cobra.Command {
+	var opts loadCmdFlags
+	cmd := &cobra.Command{
+		Use: name + " [url]", Short: description, Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			plan, err := opts.plan(cmd, args[0])
+			if err != nil {
+				return err
+			}
+			return runLoad(cmd, plan, opts.request.JSON)
+		},
+	}
+	addLoadFlags(cmd, &opts, mode)
+	return cmd
 }

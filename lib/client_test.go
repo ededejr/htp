@@ -1,0 +1,291 @@
+package lib
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func testClient(t *testing.T, target string, opts RequestOptions) *Client {
+	t.Helper()
+	c, err := NewClient(target, opts, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(c.Close)
+	return c
+}
+
+func TestClientMeasuresFinalResponse(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" {
+			http.Redirect(w, r, "/body?key=keep", http.StatusFound)
+			return
+		}
+		w.Header().Set("CF-Ray", "abc-LHR")
+		w.Header().Set("CF-Cache-Status", "HIT")
+		w.Header().Set("Set-Cookie", "test=private")
+		w.WriteHeader(http.StatusCreated)
+		io.WriteString(w, "hello")
+	}))
+	defer server.Close()
+
+	var out bytes.Buffer
+	c := testClient(t, server.URL, RequestOptions{
+		OnResponse: func(resp *http.Response) error {
+			_, err := fmt.Fprintln(&out, resp.Status)
+			return err
+		},
+	})
+	s := c.Do(context.Background(), 3, &out)
+	if !s.OK() || s.Status != 201 || s.StatusText != "201 Created" || s.URL != server.URL+"/body?key=keep" {
+		t.Fatalf("unexpected final response: %+v", s)
+	}
+	if s.Bytes != 5 || out.String() != "201 Created\nhello" || s.CFRay != "abc-LHR" || s.CacheStatus != "HIT" {
+		t.Fatalf("unexpected body or headers: %+v, output %q", s, out.String())
+	}
+	if s.StartedAt.IsZero() || s.FirstByte <= 0 || s.FirstByte > s.Total || !s.Reused || s.Connect != 0 || s.ViaProxy {
+		t.Fatalf("incorrect redirect timing: %+v", s)
+	}
+	raw, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, []byte("private")) || bytes.Contains(raw, []byte("connectNs")) || !bytes.Contains(raw, []byte("firstByteNs")) {
+		t.Fatalf("unexpected sample JSON: %s", raw)
+	}
+}
+
+func TestClientConcurrentTaggedRequests(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		if r.Method != "POST" || r.Header.Get("Content-Type") != "application/json" || string(body) != "{}" ||
+			r.Header.Get("X-Label") != "original" || r.URL.Query().Get("key") != "keep" {
+			t.Errorf("unexpected request: %s %s %v %q", r.Method, r.URL, r.Header, body)
+		}
+		io.WriteString(w, r.URL.Query().Get("run"))
+	}))
+	defer server.Close()
+	headers := http.Header{"X-Label": {"original"}}
+	c := testClient(t, server.URL+"?run=old&key=keep", RequestOptions{
+		Body: "{}", Headers: headers, TagParam: "run",
+	})
+	if headers.Get("Content-Type") != "" {
+		t.Fatal("NewClient mutated caller headers")
+	}
+	headers.Set("X-Label", "changed")
+
+	var wg sync.WaitGroup
+	for i := 1; i <= 16; i++ {
+		wg.Add(1)
+		go func(sequence int) {
+			defer wg.Done()
+			var out bytes.Buffer
+			s := c.Do(context.Background(), sequence, &out)
+			if !s.OK() || out.String() != strconv.Itoa(sequence) {
+				t.Errorf("request %d got %q, sample %+v", sequence, out.String(), s)
+			}
+		}(i)
+	}
+	wg.Wait()
+}
+
+func TestClientReportsProxyForFinalHopOnly(t *testing.T) {
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !r.URL.IsAbs() {
+			t.Error("expected a proxy request")
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer proxy.Close()
+	proxyURL, err := url.Parse(proxy.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://127.0.0.1:1/final", http.StatusFound)
+	}))
+	defer server.Close()
+	c := testClient(t, server.URL, RequestOptions{})
+	c.transport.Proxy = func(req *http.Request) (*url.URL, error) {
+		if req.URL.Path == "/final" {
+			return proxyURL, nil
+		}
+		return nil, nil
+	}
+	for i := 1; i <= 2; i++ {
+		s := c.Do(context.Background(), i, nil)
+		if !s.OK() || !s.ViaProxy || s.RemoteAddr != proxy.Listener.Addr().String() {
+			t.Fatalf("expected final proxy peer: %+v", s)
+		}
+	}
+}
+
+func TestClientProtocolsAndReuse(t *testing.T) {
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+
+	for _, tc := range []struct {
+		protocol string
+		fresh    bool
+		want     string
+	}{
+		{"auto", false, "HTTP/2.0"},
+		{"h2", true, "HTTP/2.0"},
+		{"http/1.1", false, "HTTP/1.1"},
+		{"http/1.1", true, "HTTP/1.1"},
+	} {
+		t.Run(fmt.Sprintf("%s/fresh=%t", tc.protocol, tc.fresh), func(t *testing.T) {
+			c := testClient(t, server.URL, RequestOptions{Fresh: tc.fresh, Protocol: tc.protocol})
+			c.transport.TLSClientConfig.RootCAs = server.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
+			for i := 1; i <= 2; i++ {
+				s := c.Do(context.Background(), i, nil)
+				if !s.OK() || s.Protocol != tc.want || s.RemoteAddr != server.Listener.Addr().String() || s.IPFamily == "" || s.FirstByte <= 0 {
+					t.Fatalf("wrong protocol or peer: %+v", s)
+				}
+				reused := i == 2 && !tc.fresh
+				if s.Reused != reused || (s.TLS > 0) == reused || (s.Connect > 0) == reused || s.DNS != 0 {
+					t.Fatalf("wrong connection timings: %+v", s)
+				}
+			}
+		})
+	}
+}
+
+func TestClientRejectsHTTP2FallbackBeforeSendingBody(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("request reached HTTP/1.1 server")
+	}))
+	defer server.Close()
+	c := testClient(t, server.URL, RequestOptions{Protocol: "h2", Body: "{}"})
+	c.transport.TLSClientConfig.RootCAs = server.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
+	s := c.Do(context.Background(), 1, nil)
+	if s.Error != "protocol" || s.Status != 0 || s.FirstByte != 0 || s.OK() {
+		t.Fatalf("expected a protocol failure: %+v", s)
+	}
+}
+
+func TestClientConcurrentFreshHTTP2(t *testing.T) {
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+	c := testClient(t, server.URL, RequestOptions{Protocol: "h2", Fresh: true, Timeout: 2 * time.Second})
+	c.transport.TLSClientConfig.RootCAs = server.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
+	var wg sync.WaitGroup
+	for i := 1; i <= 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s := c.Do(context.Background(), 1, nil)
+			if !s.OK() || s.Reused || s.TLS <= 0 || s.Connect <= 0 {
+				t.Errorf("bad fresh HTTP/2 sample: %+v", s)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestClientBodyTimeoutPreservesPartialResult(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "partial")
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	c := testClient(t, server.URL, RequestOptions{Timeout: 250 * time.Millisecond})
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	s := c.Do(ctx, 1, nil)
+	if ctx.Err() != nil || s.OK() || s.Status != 200 || s.Bytes != 7 || s.FirstByte <= 0 || s.Total <= s.FirstByte || s.Error != "timeout" {
+		t.Fatalf("expected failed partial response: %+v", s)
+	}
+}
+
+func TestClientCancellationAndSanitization(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	c := testClient(t, "http://user:private@127.0.0.1/?token=secret", RequestOptions{})
+	s := c.Do(ctx, 1, nil)
+	if s.Error != "canceled" || s.FirstByte != 0 || s.URL != "http://127.0.0.1/" || strings.Contains(s.ErrorDetail, "secret") {
+		t.Fatalf("expected a sanitized cancellation: %+v", s)
+	}
+}
+
+func TestClientHidesMalformedRedirectCredentials(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", "https://user:secret@invalid/%zz?token=secret")
+		w.WriteHeader(http.StatusTemporaryRedirect)
+	}))
+	defer server.Close()
+	s := testClient(t, server.URL, RequestOptions{}).Do(context.Background(), 1, nil)
+	if s.Error == "" || strings.Contains(s.ErrorDetail, "secret") {
+		t.Fatalf("expected a sanitized redirect error: %+v", s)
+	}
+}
+
+func TestClientCompressionAndNonSuccessStatus(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Accept-Encoding") == "gzip" {
+			w.Header().Set("Content-Encoding", "gzip")
+			w.WriteHeader(http.StatusNotFound)
+			z := gzip.NewWriter(w)
+			io.WriteString(z, "compressed")
+			z.Close()
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+		io.WriteString(w, "plain")
+	}))
+	defer server.Close()
+	for _, tc := range []struct {
+		compression bool
+		want        int64
+	}{{false, 5}, {true, 10}} {
+		c := testClient(t, server.URL, RequestOptions{Compression: tc.compression})
+		s := c.Do(context.Background(), 1, nil)
+		if s.OK() || s.Status != 404 || s.Error != "" || s.Bytes != tc.want {
+			t.Fatalf("compression %t returned %+v", tc.compression, s)
+		}
+	}
+}
+
+func TestClientPropagatesOutputFailure(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "data")
+	}))
+	defer server.Close()
+	for _, opts := range []RequestOptions{
+		{OnResponse: func(*http.Response) error { return io.ErrClosedPipe }},
+		{},
+	} {
+		c := testClient(t, server.URL, opts)
+		r, w := io.Pipe()
+		r.Close()
+		s := c.Do(context.Background(), 1, w)
+		w.Close()
+		if s.OK() || s.Error != "output" || s.ErrorDetail != io.ErrClosedPipe.Error() || s.Status != 200 {
+			t.Fatalf("expected output failure: %+v", s)
+		}
+	}
+}
