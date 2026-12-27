@@ -189,6 +189,9 @@ func RunLoadTestContext(ctx context.Context, plan LoadPlan) (LoadSnapshot, time.
 		return LoadSnapshot{}, 0, err
 	}
 	defer client.Close()
+	// This client belongs to one run. Keep the full trace for callers
+	// observing samples or responses, including verbose CLI output.
+	client.summaryOnly = plan.OnSample == nil && !plan.Verbose && plan.Options.OnResponse == nil
 
 	var pacer *requestPacer
 	if plan.Rate > 0 {
