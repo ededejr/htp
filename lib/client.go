@@ -23,15 +23,16 @@ import (
 // per final response, before copying its body. It must not read or close the
 // body and must be safe for concurrent use if Do is called concurrently.
 type RequestOptions struct {
-	Method      string
-	Headers     http.Header
-	Body        string
-	Timeout     time.Duration
-	Fresh       bool
-	Protocol    string
-	Compression bool
-	TagParam    string
-	OnResponse  func(*http.Response) error `json:"-"`
+	Method       string
+	Headers      http.Header
+	Body         string
+	Timeout      time.Duration
+	Fresh        bool
+	MaxIdleConns int // Across all hosts. Zero uses the configured concurrency.
+	Protocol     string
+	Compression  bool
+	TagParam     string
+	OnResponse   func(*http.Response) error `json:"-"`
 }
 
 // Sample records one request. FirstByte and Total include redirects. Connection
@@ -253,6 +254,12 @@ func setRequestHeaders(req *http.Request, headers http.Header) error {
 }
 
 func (opts RequestOptions) template(target string) (*http.Request, error) {
+	if opts.MaxIdleConns < 0 {
+		return nil, errors.New("max idle connections must be nonnegative")
+	}
+	if opts.Fresh && opts.MaxIdleConns != 0 {
+		return nil, errors.New("cannot combine fresh requests with a custom idle pool")
+	}
 	if opts.Method == "" && opts.Body != "" {
 		opts.Method = http.MethodPost
 	}
@@ -322,6 +329,10 @@ func newClient(target string, opts RequestOptions, concurrency int, proxy func(*
 		return nil, err
 	}
 	dialer := &net.Dialer{Timeout: opts.Timeout, KeepAlive: 30 * time.Second}
+	idle := opts.MaxIdleConns
+	if idle == 0 {
+		idle = concurrency
+	}
 	transport := &http.Transport{
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			conn, err := dialer.DialContext(ctx, network, addr)
@@ -335,7 +346,7 @@ func newClient(target string, opts RequestOptions, concurrency int, proxy func(*
 		TLSHandshakeTimeout:   opts.Timeout,
 		ExpectContinueTimeout: time.Second,
 		MaxConnsPerHost:       concurrency,
-		MaxIdleConns:          concurrency,
+		MaxIdleConns:          idle,
 		MaxIdleConnsPerHost:   concurrency,
 		IdleConnTimeout:       90 * time.Second,
 		DisableCompression:    !opts.Compression,
