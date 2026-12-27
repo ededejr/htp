@@ -22,6 +22,7 @@
   The [router](../skills/htp/SKILL.md) directs changes, HTTP tracing,
   benchmark analysis, packaging and regional measurements. The Git ignore
   exception makes that directory visible while leaving binaries ignored.
+- Restored the original level-three `htp` title in [readme.md](../readme.md).
 
 ### Verification
 - `go test -race ./...`, `go vet ./...` and the focused workflow tests
@@ -32,5 +33,7 @@
   preserved both samples and returned null latency groups.
 - The skill validator accepted the router and all five workflows. Local
   Markdown links and staged files were checked in a clean export.
+- `head -n 1 readme.md` printed `### htp`. The remaining README text
+  matched the previous revision.
 - The Docker daemon was unavailable. The image and live Fly run remain
   unverified. The preview did not provision resources.
