@@ -268,3 +268,59 @@ func TestMergeSnapshotsMixedPacing(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadSummaryWithAndWithoutObserver(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("n") {
+		case "1":
+			http.Redirect(w, r, "/final", http.StatusFound)
+		case "2":
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case "3":
+			w.Header().Set("Content-Length", "5")
+			w.Write([]byte("x"))
+		default:
+			w.Header().Set("CF-Cache-Status", "HIT")
+			w.Write([]byte("ok"))
+		}
+	}))
+	defer server.Close()
+	plan := LoadPlan{
+		Target: server.URL, Requests: 3, Connections: 1, Measure: MeasureHeaders,
+		Options: RequestOptions{TagParam: "n"},
+	}
+	var observed []Sample
+	for _, observe := range []bool{false, true} {
+		if observe {
+			plan.OnSample = func(s Sample) { observed = append(observed, s) }
+		}
+		s, _, err := RunLoadTest(plan)
+		if err != nil || s.Successes != 1 || s.Reused != 1 || s.Bytes != 2 ||
+			s.HTTPErrors != 1 || s.Errors["body"] != 1 || s.Statuses["200"] != 2 {
+			t.Fatalf("observer %t: %+v, %v", observe, s, err)
+		}
+	}
+	if len(observed) != 3 || observed[0].URL != server.URL+"/final" || observed[0].CacheStatus != "HIT" ||
+		observed[0].FirstByte <= 0 || observed[0].RemoteAddr == "" || observed[2].ErrorDetail == "" {
+		t.Fatalf("incomplete observed samples: %+v", observed)
+	}
+}
+
+func BenchmarkLoadSummary(b *testing.B) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("CF-Cache-Status", "HIT")
+		w.Write([]byte("ok"))
+	}))
+	defer server.Close()
+	plan := LoadPlan{
+		Target: server.URL, Measure: MeasureHeaders, Connections: 1,
+		Requests: b.N, Warmup: 1,
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	s, _, err := RunLoadTest(plan)
+	b.StopTimer()
+	if err != nil || s.Successes != b.N || s.Reused != b.N || s.Bytes != int64(b.N)*2 {
+		b.Fatalf("expected %d complete warm requests: %+v, %v", b.N, s, err)
+	}
+}

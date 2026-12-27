@@ -69,9 +69,10 @@ func (s Sample) OK() bool {
 
 // Client owns a connection pool and an immutable request template.
 type Client struct {
-	transport *clientTransport
-	template  *http.Request
-	opts      RequestOptions
+	transport   *clientTransport
+	template    *http.Request
+	opts        RequestOptions
+	summaryOnly bool
 }
 
 // net/http can put a speculative dial into the idle pool before any request
@@ -389,7 +390,7 @@ func (c *Client) Do(ctx context.Context, sequence int, body io.Writer) Sample {
 	}
 	start := time.Now()
 	trace := &hopTrace{}
-	req = req.WithContext(httptrace.WithClientTrace(ctx, trace.hooks(start)))
+	req = req.WithContext(httptrace.WithClientTrace(ctx, trace.hooks(start, c.summaryOnly)))
 	client := http.Client{Transport: transport}
 	client.CheckRedirect = func(next *http.Request, via []*http.Request) error {
 		if len(via) >= 10 {
@@ -406,7 +407,7 @@ func (c *Client) Do(ctx context.Context, sequence int, body io.Writer) Sample {
 		}
 		// Use a separate trace for each hop. Earlier dials may still be finishing.
 		trace = &hopTrace{}
-		*next = *next.WithContext(httptrace.WithClientTrace(ctx, trace.hooks(start)))
+		*next = *next.WithContext(httptrace.WithClientTrace(ctx, trace.hooks(start, c.summaryOnly)))
 		req = next
 		return nil
 	}
@@ -415,10 +416,12 @@ func (c *Client) Do(ctx context.Context, sequence int, body io.Writer) Sample {
 	s := trace.snapshot()
 	s.StartedAt = start.UTC()
 	if resp != nil {
-		s.Status, s.StatusText, s.Protocol = resp.StatusCode, resp.Status, resp.Proto
-		s.Headers = resp.Header
-		s.CFRay = resp.Header.Get("CF-Ray")
-		s.CacheStatus = resp.Header.Get("CF-Cache-Status")
+		s.Status = resp.StatusCode
+		if !c.summaryOnly {
+			s.StatusText, s.Protocol, s.Headers = resp.Status, resp.Proto, resp.Header
+			s.CFRay = resp.Header.Get("CF-Ray")
+			s.CacheStatus = resp.Header.Get("CF-Cache-Status")
+		}
 	}
 	if err == nil {
 		if c.opts.OnResponse != nil {
@@ -454,6 +457,9 @@ func (c *Client) Do(ctx context.Context, sequence int, body io.Writer) Sample {
 		} else if deadline, ok := ctx.Deadline(); ok && !finished.Before(deadline) {
 			err = context.DeadlineExceeded
 		}
+	}
+	if c.summaryOnly && err == nil {
+		return s
 	}
 	target := *req.URL
 	target.User, target.Fragment, target.RawFragment = nil, "", ""
@@ -557,7 +563,24 @@ func (t *hopTrace) snapshot() Sample {
 	return t.sample
 }
 
-func (t *hopTrace) hooks(start time.Time) *httptrace.ClientTrace {
+func (t *hopTrace) hooks(start time.Time, summaryOnly bool) *httptrace.ClientTrace {
+	firstByte := func() {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		if t.sample.FirstByte == 0 {
+			t.sample.FirstByte = time.Since(start)
+		}
+	}
+	if summaryOnly {
+		return &httptrace.ClientTrace{
+			GotConn: func(info httptrace.GotConnInfo) {
+				t.mu.Lock()
+				defer t.mu.Unlock()
+				t.sample.Reused, _ = acquire(info, nil)
+			},
+			GotFirstResponseByte: firstByte,
+		}
+	}
 	var hooks httptrace.ClientTrace
 	hooks = httptrace.ClientTrace{
 		DNSStart: func(httptrace.DNSStartInfo) {
@@ -627,13 +650,7 @@ func (t *hopTrace) hooks(start time.Time) *httptrace.ClientTrace {
 				}
 			}
 		},
-		GotFirstResponseByte: func() {
-			t.mu.Lock()
-			defer t.mu.Unlock()
-			if t.sample.FirstByte == 0 {
-				t.sample.FirstByte = time.Since(start)
-			}
-		},
+		GotFirstResponseByte: firstByte,
 	}
 	return &hooks
 }
