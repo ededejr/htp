@@ -75,11 +75,40 @@ type Client struct {
 type clientTransport struct {
 	*http.Transport
 	strictH2   bool
+	proxyAuth  *proxyAuth
 	tunnelOnce sync.Once
 	tunnel     *http.Transport
 }
 
+// Redirects can switch proxies or bypass them. Bind explicit credentials
+// to the first HTTP proxy and let net/http handle proxy URL credentials.
+type proxyAuth struct {
+	proxy  *url.URL
+	header http.Header
+}
+
+func (a *proxyAuth) matches(proxy *url.URL) bool {
+	return proxy != nil && proxy.User == nil && proxy.Scheme == a.proxy.Scheme &&
+		strings.EqualFold(proxy.Host, a.proxy.Host)
+}
+
+func (a *proxyAuth) connectHeader(_ context.Context, proxy *url.URL, _ string) (http.Header, error) {
+	if a.matches(proxy) {
+		return a.header.Clone(), nil
+	}
+	return nil, nil
+}
+
 func (t *clientTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if t.proxyAuth != nil && req.URL.Scheme == "http" {
+		// Only a forward proxy receives the header on the request itself.
+		// Keep the original request clean for redirects.
+		proxy, err := t.Proxy(req)
+		if err == nil && t.proxyAuth.matches(proxy) {
+			req = req.Clone(req.Context())
+			req.Header["Proxy-Authorization"] = t.proxyAuth.header.Values("Proxy-Authorization")
+		}
+	}
 	if t.strictH2 && t.Proxy != nil {
 		proxy, err := t.Proxy(req)
 		if err == nil && proxy != nil && proxy.Scheme == "https" {
@@ -226,6 +255,10 @@ func (opts RequestOptions) template(target string) (*http.Request, error) {
 // NewClient validates the target and sizes the connection pool. The default
 // timeout is 10 seconds, including redirects and body reads.
 func NewClient(target string, opts RequestOptions, concurrency int) (*Client, error) {
+	return newClient(target, opts, concurrency, http.ProxyFromEnvironment)
+}
+
+func newClient(target string, opts RequestOptions, concurrency int, proxy func(*http.Request) (*url.URL, error)) (*Client, error) {
 	if concurrency < 1 {
 		return nil, errors.New("connections must be at least 1")
 	}
@@ -240,7 +273,7 @@ func NewClient(target string, opts RequestOptions, concurrency int) (*Client, er
 		return nil, err
 	}
 	transport := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
+		Proxy:                 proxy,
 		DialContext:           (&net.Dialer{Timeout: opts.Timeout, KeepAlive: 30 * time.Second}).DialContext,
 		TLSClientConfig:       &tls.Config{},
 		TLSHandshakeTimeout:   opts.Timeout,
@@ -262,8 +295,20 @@ func NewClient(target string, opts RequestOptions, concurrency int) (*Client, er
 			return nil
 		}
 	}
+	tr := &clientTransport{Transport: transport, strictH2: opts.Protocol == "h2"}
+	if values := req.Header.Values("Proxy-Authorization"); len(values) > 0 {
+		req.Header.Del("Proxy-Authorization")
+		first, err := proxy(req)
+		if err != nil {
+			return nil, errors.New("cannot select proxy for target")
+		}
+		if first != nil && first.User == nil && (first.Scheme == "http" || first.Scheme == "https") {
+			tr.proxyAuth = &proxyAuth{first, http.Header{"Proxy-Authorization": values}}
+			tr.GetProxyConnectHeader = tr.proxyAuth.connectHeader
+		}
+	}
 	return &Client{
-		transport: &clientTransport{Transport: transport, strictH2: opts.Protocol == "h2"},
+		transport: tr,
 		template:  req,
 		opts:      opts,
 	}, nil
@@ -292,7 +337,7 @@ func (c *Client) Do(ctx context.Context, sequence int, body io.Writer) Sample {
 	if c.opts.Fresh {
 		// DisableKeepAlives alone still allows concurrent HTTP/2 requests
 		// to acquire the same connection before its first stream starts.
-		transport = &clientTransport{Transport: transport.Clone(), strictH2: transport.strictH2}
+		transport = &clientTransport{Transport: transport.Clone(), strictH2: transport.strictH2, proxyAuth: transport.proxyAuth}
 		defer transport.CloseIdleConnections()
 	}
 	start := time.Now()
@@ -305,6 +350,9 @@ func (c *Client) Do(ctx context.Context, sequence int, body io.Writer) Sample {
 		}
 		if c.opts.Protocol == "h2" && next.URL.Scheme != "https" {
 			return errHTTP2
+		}
+		if via[len(via)-1].URL.Scheme == "https" && next.URL.Scheme == "http" {
+			return errors.New("refusing redirect from HTTPS to HTTP")
 		}
 		// Use a separate trace for each hop. Earlier dials may still be finishing.
 		trace = &hopTrace{}
@@ -357,6 +405,13 @@ func (c *Client) Do(ctx context.Context, sequence int, body io.Writer) Sample {
 	}
 	if err != nil {
 		target.RawQuery, target.ForceQuery = "", false
+		// Response metadata can echo the request URI, including its query.
+		if strings.ContainsAny(s.CFRay, "/?") {
+			s.CFRay = ""
+		}
+		if strings.ContainsAny(s.CacheStatus, "/?") {
+			s.CacheStatus = ""
+		}
 		if s.Error == "" {
 			s.Error = requestError(err, s.Status != 0)
 		}
@@ -370,6 +425,10 @@ func (c *Client) Do(ctx context.Context, sequence int, body io.Writer) Sample {
 			if strings.HasPrefix(err.Error(), "failed to parse Location header") {
 				s.Error = "redirect"
 				err = errors.New("invalid redirect location")
+			} else if s.Error == "request" {
+				// Untyped protocol errors can quote a rejected header value
+				// or a proxy's arbitrary CONNECT response.
+				err = errors.New("HTTP request failed")
 			} else if strings.Contains(err.Error(), "//") || strings.Contains(err.Error(), "?") {
 				err = errors.New("request failed, URL omitted")
 			}

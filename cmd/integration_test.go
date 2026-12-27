@@ -185,3 +185,23 @@ func TestRejectInvalidPlansBeforeSendingWrites(t *testing.T) {
 		}
 	}
 }
+
+func TestTraceDoesNotEchoPrivateResponseText(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, rw, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.Close()
+		rw.WriteString("HTTP/1.1 200 private\r\nCF-Ray: /?private\r\nCF-Cache-Status: /?private\r\nContent-Length: 3\r\n\r\nx")
+		rw.Flush()
+	}))
+	defer server.Close()
+	for _, flag := range []string{"--trace", "--json"} {
+		out, stderr, err := invoke(server.URL+"?private", flag)
+		if !errors.Is(err, errMeasurements) || !strings.Contains(out, "200") || !strings.Contains(out, "body") || strings.Contains(out+stderr, "private") {
+			t.Errorf("%s: %q %q %v", flag, out, stderr, err)
+		}
+	}
+}
