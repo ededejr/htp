@@ -21,4 +21,5 @@
 go.work
 # Built files
 htp
+!/skills/htp/
 dist/
