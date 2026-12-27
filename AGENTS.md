@@ -49,10 +49,17 @@ Use the `de-sw-prs` skill when drafting, editing or reviewing PR titles,
 descriptions and stack navigation. Follow its `de-writing` guidance and
 independent review process.
 
-If the skills are unavailable, check the diff against the intended base.
-Start the body with `### summary` and explain in first person what changed
-and why. Include `### tests` only for checks you ran. For stacked PRs,
-verify the review order, links and current PR marker against GitHub.
+Check the diff against the intended base. Use these sections for htp PRs
+whether or not the skills are installed. Omit empty sections.
+
+- Start with `### summary`. Explain in first person what changed and why.
+- Use `### context` when prior behavior, a constraint or a tradeoff helps
+  reviewers understand the change. Give that background its own section
+  even on small fixes and documentation PRs.
+- Use `### tests` whenever you ran checks. Describe what you verified,
+  the results and any significant limits. Documentation checks count.
+- For stacked PRs, end with `### stack`. Verify the full review order,
+  links, merge states and current PR marker against GitHub.
 
 ## Commits and session logs
 

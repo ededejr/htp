@@ -8,8 +8,8 @@
   guidance for writing pull requests.
 
 ### Decisions
-- Refer to the installed skills by name. Keep a short fallback in the
-  repository for contributors who don't have them.
+- Refer to the installed skills by name. Keep the repository's title and
+  section guidance available to contributors with or without the skills.
 - Apply the repository's `type: [area] summary` convention to PR titles
   and preserve the full titles in stack links.
 
@@ -17,6 +17,8 @@
 - `AGENTS.md` directs PR authors and reviewers to `de-sw-prs` for titles,
   descriptions and stack navigation, including its `de-writing` guidance
   and independent review process.
+- Give useful background and completed checks their own sections, including
+  on documentation PRs. Keep stack navigation last on stacked PRs.
 
 ### Verification
 - Confirmed both skills and their PR writing references are readable.
