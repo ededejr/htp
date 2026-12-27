@@ -104,7 +104,10 @@ func (c *Client) Run(ctx context.Context, region string, p probe.Plan) (batch pr
 	if err != nil {
 		return batch, err
 	}
+	// A lost create reply must not force us to guess an ID or repeat the POST.
+	name := "htp-" + strings.ToLower(rand.Text())
 	create := map[string]any{
+		"name":        name,
 		"region":      region,
 		"skip_launch": true,
 		"config": map[string]any{
@@ -119,28 +122,35 @@ func (c *Client) Run(ctx context.Context, region string, p probe.Plan) (batch pr
 		},
 	}
 	var machine struct {
-		ID, Region machineField[string]
-		PrivateIP  machineField[string] `json:"private_ip"`
+		ID, Name, Region machineField[string]
+		PrivateIP        machineField[string] `json:"private_ip"`
 	}
-	if err := c.request(ctx, http.MethodPost, "", create, &machine); err != nil {
-		return batch, fmt.Errorf("create Fly Machine (check the app for leftover Machines): %w", err)
+	if err := ctx.Err(); err != nil {
+		return batch, err
 	}
+	err = c.request(ctx, http.MethodPost, "", create, &machine)
 	id := machine.ID.value
-	if !validName.MatchString(id) {
-		return batch, errors.New("create Fly Machine returned no unique valid ID, check the app for remaining Machines")
+	if err == nil && (machine.Name.value != name || !validName.MatchString(id)) {
+		err = errors.New("missing or ambiguous Machine identity")
 	}
-	path := "/" + id
+	if err != nil {
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
+		cause := fmt.Errorf("create Fly Machine: %w", err)
+		var status statusError
+		if errors.As(err, &status) && status >= 400 && status < 500 && status != http.StatusRequestTimeout {
+			return batch, cause
+		}
+		return batch, errors.Join(cause, c.destroy(name, ""))
+	}
 	destroyed := false
 	defer func() {
-		if destroyed {
-			return
-		}
-		cleanup, stop := context.WithTimeout(context.Background(), 10*time.Second)
-		defer stop()
-		if e := c.request(cleanup, http.MethodDelete, path+"?force=true", nil, nil); e != nil && !errors.Is(e, statusError(404)) {
-			err = errors.Join(err, fmt.Errorf("destroy Fly Machine %s: %w", id, e))
+		if !destroyed {
+			err = errors.Join(err, c.destroy(name, id))
 		}
 	}()
+	path := "/" + id
 	if !validRegion.MatchString(machine.Region.value) {
 		return batch, errors.New("Fly Machine returned an invalid region")
 	}
@@ -175,6 +185,66 @@ func (c *Client) Run(ctx context.Context, region string, p probe.Plan) (batch pr
 	}
 	destroyed = true
 	return batch, nil
+}
+
+func (c *Client) destroy(name, id string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if id == "" {
+		var err error
+		id, err = c.findMachine(ctx, name)
+		if err != nil {
+			return fmt.Errorf("check the app for %s: %w", name, err)
+		}
+	}
+	var reply struct{ OK machineField[bool] }
+	err := c.request(ctx, http.MethodDelete, "/"+id+"?force=true", nil, &reply)
+	if errors.Is(err, statusError(http.StatusNotFound)) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("destroy Fly Machine %s: %w", id, err)
+	}
+	if !reply.OK.value {
+		return fmt.Errorf("Fly did not confirm destruction of Machine %s", id)
+	}
+	return nil
+}
+
+// Fly enforces name uniqueness on a best-effort basis. Check the entire
+// unpaginated list. Retry an absent record while creation becomes visible.
+func (c *Client) findMachine(ctx context.Context, name string) (string, error) {
+	for attempt := 0; ; attempt++ {
+		var machines []struct{ ID, Name machineField[string] }
+		if err := c.request(ctx, http.MethodGet, "?summary=true", nil, &machines); err != nil {
+			return "", fmt.Errorf("list Fly Machines: %w", err)
+		}
+		var id string
+		seen := make(map[string]bool, len(machines))
+		for _, m := range machines {
+			if m.Name.value == "" || !validName.MatchString(m.ID.value) || seen[m.ID.value] {
+				return "", errors.New("ambiguous Fly Machine list")
+			}
+			seen[m.ID.value] = true
+			if m.Name.value == name {
+				if id != "" {
+					return "", errors.New("multiple Fly Machines match the probe name")
+				}
+				id = m.ID.value
+			}
+		}
+		if id != "" {
+			return id, nil
+		}
+		if attempt == 4 {
+			return "", errors.New("probe missing from Fly Machine list")
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(250 * time.Millisecond << attempt):
+		}
+	}
 }
 
 func (c *Client) wait(ctx context.Context, path, state string) error {
