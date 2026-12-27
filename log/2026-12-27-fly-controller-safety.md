@@ -11,8 +11,9 @@
 - Keep operation names, HTTP status and cancellation causes. Discard raw
   transport errors and suppress the executable's default HTTP logging.
 - Pair the Machine ID with a random per-create name. When a create reply is
-  lost or ambiguous, use a bounded list lookup for cleanup only. Never start
-  a recovered Machine or retry creation.
+  lost or ambiguous, filter by a separate random metadata marker and
+  verify the name and marker in the returned record. Never start a
+  recovered Machine or retry creation.
 
 ### Changes
 - Validate lifecycle fields at the Machines API boundary. Retain verified
@@ -34,3 +35,6 @@
 - Reproduced the missing-ID cleanup gap and ran the recovery, lifecycle and
   provider error tests five times with the race detector. The fixture saw
   one deletion for the matching probe and none for ambiguous lists.
+- Checked the documented Machines API filter and deletion response.
+  A replacement with the same name and a different marker cannot authorize
+  deletion. Preserve a definitive create rejection during cancellation.
