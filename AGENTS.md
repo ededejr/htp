@@ -38,6 +38,18 @@ the core measurement loop.
   when a workflow is misleading. Propose larger changes with a concrete
   reason and next step.
 
+## Pull requests
+
+Use the `de-sw-prs` skill when drafting, editing or reviewing PR titles,
+descriptions and stack navigation. Follow its `de-writing` guidance and
+independent review process.
+
+If the skills are unavailable, check the diff against the intended base.
+Keep title prose lowercase and preserve technical names. Start the body
+with `### summary` and explain in first person what changed and why.
+Include `### tests` only for checks you ran. For stacked PRs, verify the
+review order, links and current PR marker against GitHub.
+
 ## Commits and session logs
 
 Use Conventional Commits. Prefer `type: [area] summary` with a lowercase
