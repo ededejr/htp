@@ -31,4 +31,11 @@
   redirects. Verified rejection before replay and two clean reads after
   a 303. An unsupported SOCKS4 proxy received plaintext before validation.
   The regression now rejects it on setup and on redirects.
+- Confirmed an absolute 307 preserves the body and virtual Host when
+  the two port strings differ only by leading zeroes.
+- Applied the same origin check to proxy credentials. Distinct Unicode DNS
+  names and case-sensitive IPv6 zones must not share CONNECT credentials.
+- A CGI proxy configuration blocked a remote HTTP dry run. Kept local
+  proxy preflight in client creation and comparison, leaving remote template
+  validation independent of the controller's environment.
 - `go test -race -count=1 ./...` and `go vet ./...` passed locally.
