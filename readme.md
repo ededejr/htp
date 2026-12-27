@@ -1,28 +1,145 @@
 ### htp
 
-a spiritual successor to [traffika](https://github.com/ededejr/traffika)
+Inspect an HTTP request, benchmark an endpoint or compare two versions.
+All commands use the same Go HTTP client.
+This project grew out of [Traffika](https://github.com/ededejr/traffika).
 
+## Run in a container
+
+The image runs `htp` directly. Pass the URL and flags after the image name.
+With no arguments it prints help. Docker builds the binary with Go 1.26,
+so you do not need Go on the host.
+
+```sh
+docker build --pull -t htp .
+docker run --rm htp https://edede.com/ --trace
+mkdir -p dist
+docker run --rm htp https://edede.com/ --count 5 --interval 1s --json > dist/traces.jsonl
 ```
-htp is a cli tool for making and measuring http requests
 
-Usage:
-  htp [url] [flags]
-  htp [command]
+The container runs as a non-root user and exits when the command finishes.
+It needs outbound network access and opens no listening ports. Use public
+URLs without tokens if the platform logs the arguments or output. Run
+benchmarks only against authorized endpoints.
 
-Available Commands:
-  bench       Run an opinionated HTTP benchmark against an endpoint
-  compare     Benchmark two endpoints with the same settings and show the delta
-  loadtest    Run an HTTP load test against an endpoint
+### Measure across regions
 
-Flags:
-  -n, --count int            Repeat request this many times
-  -d, --data string          Request body to send
-      --duration duration    Repeat requests for this long
-  -H, --header stringArray   Request header in 'Key: Value' format
-  -h, --help                 help for htp
-      --interval duration    Wait between repeated requests
-  -X, --method string        HTTP method to use
-      --trace                Measure request timings
+Run the same image as a one-off job in each region. Supply the same URL
+and flags, save stdout as JSON Lines and label each file with the region
+where the job actually ran. Compare samples with `reused: false` separately
+from those with `reused: true`. Use `--fresh` to measure new connections only.
 
-Use "htp [command] --help" for more information about a command.
+The [Fly example](examples/fly/README.md) shows how to run a single job or
+launch several and collect a combined report. Its controller runs separately
+from the image. The following preview needs Go and no Fly credentials.
+
+```sh
+go run ./examples/fly https://edede.com/ --regions all --dry-run
 ```
+
+## Build locally
+
+Use Go 1.26 or newer with the latest security patches.
+
+```sh
+go build -o htp .
+./htp https://edede.com/ --trace
+mkdir -p dist
+./htp https://edede.com/ --count 5 --interval 1s --json > dist/traces.jsonl
+```
+
+A plain request streams the body to stdout after the status line. Use
+`-X HEAD` for response headers, `--trace` for timings or `--json` for one
+measurement per line. Repeats continue after failed attempts. Use `--count`
+or `--duration` to repeat and `--interval` to wait between requests.
+Explicit count and duration limits must be positive in every command.
+
+```sh
+./htp http://localhost:8080/items -H 'X-Test: demo' -d '{"item":"book"}'
+./htp bench http://localhost:8080/ -n 100 -c 4 --warmup 5 --rate 20
+./htp loadtest http://localhost:8080/items -X PUT --data '{}' -n 50 -c 2 --json
+./htp compare http://localhost:8080/a http://localhost:8080/b -n 50 --rounds 2
+```
+
+### Request controls
+
+| Flag | Behavior |
+| --- | --- |
+| `-X`, `--method` | Defaults to GET, or POST with a nonempty body. |
+| `--data`, `-H` | Body and repeatable headers for direct and load commands. The default body content type is JSON. |
+| `--timeout` | Entire request including redirects and downloads. Defaults to 10s. |
+| `--protocol` | `auto` negotiates, `http/1.1` disables HTTP/2 and `h2` requires HTTP/2 over TLS. |
+| `--fresh` | Isolates each request's connection pool. DNS and CDN caches may still be warm. |
+| `--compression` | Enables Go's automatic gzip negotiation and decompression. |
+| `--tag-param KEY` | Opts into a per-request sequence in the query, replacing KEY. This changes cache keys. Leave it off for normal CDN comparisons. |
+
+For direct requests `-d` means data. For bench, loadtest and compare it means
+duration. Use `--data` for an unambiguous body. HTTP clients follow up to
+nine redirects. A redirect or protocol-level retry can generate extra network
+requests within a single measured attempt.
+
+## Benchmarks
+
+`bench` defaults to a ten-second first-byte test. `loadtest` defaults to 1,000
+full-body requests. Explicit `-n` or `-d` replaces the default. With both,
+issuing stops at the earlier limit and in-flight requests finish under their
+individual deadlines. Interrupting the process cancels active requests.
+
+- `-c` controls in-flight requests, including HTTP/2 streams. Automatic concurrency
+  uses up to 16 workers per available Go CPU, capped at 256, and aims for ten
+  requests per worker on fixed budgets. Set it explicitly for comparisons across machines.
+- `--rate` paces starts across the entire worker pool. Zero disables pacing.
+  A slow server can reduce the achieved rate. Missed starts do not accumulate
+  into a burst when the server catches up.
+- `--warmup N` runs N extra requests on the same pool before each measured run.
+  They do not enter the measured duration, counts, failures or latency distribution.
+  Warm-ups and comparison rounds also repeat writes. Use disposable test data.
+- `compare` validates both request templates before sending any warm-ups
+  or measured requests. It uses the bench defaults for each side.
+  `--rounds 2` runs A, B, B, A.
+  Each run gets its own pool. Counts, wall times and histograms are merged per side.
+  Deltas are right minus left, with a null delta if either side has no successes.
+- `--json` writes one summary with run settings. `-v` writes diagnostics to stderr.
+  Verbose output can reduce throughput.
+
+### Reading a report
+
+Only complete final 2xx responses contribute to latency, delivered body bytes
+and successful throughput. A truncated 200 is a transport failure. Its status
+still appears in the status counts. A completed 503 is an HTTP failure.
+`failures` sums both categories. `requestsPerSecond` counts all attempts and
+`successesPerSecond` counts completed successes. A run with no successes
+has `latency: null`.
+
+`--measure headers` times the first response byte. `--measure body` times the
+complete body. Both drain the response, so a slow download affects throughput.
+First byte can include an informational response such as 103 Early Hints.
+On a 101 protocol switch, htp closes the upgraded connection and records
+an HTTP failure. Timings include redirects. DNS, TCP, TLS and reuse describe the
+final hop. Missing phase timings were unobserved. When `viaProxy` is true,
+the connected peer can be the proxy. Byte counts reflect data delivered to
+the reader after any transparent decompression, excluding headers.
+
+Sample durations use nanoseconds (`firstByteNs`, `totalNs`). Summaries use
+milliseconds. Percentiles use nearest ranks in 100 µs histogram buckets with
+midpoint estimates clamped to observed extrema. Small samples are useful for
+a quick comparison but give weak evidence about tail latency. HTTP timings
+exclude browser rendering and subresources.
+
+Exit status is 0 on success, 1 for configuration or execution errors, 2 for
+reports containing failures or no successful measurements, and 130 on interrupt.
+Inspect reports before sharing them. Successful URLs may contain query strings.
+
+## Verify locally
+
+```sh
+go test -race ./...
+go vet ./...
+go test ./lib -run '^$' -bench SingleWorkerRecorder -benchmem
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o dist/htp-linux-amd64 .
+```
+
+Tests use local HTTP and TLS servers. The Fly example tests simulate the
+Machines API and run the compiled htp CLI against a local server. The recorder
+benchmark measures statistics collection for ten synthetic responses and
+excludes network I/O.

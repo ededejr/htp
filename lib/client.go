@@ -1,0 +1,454 @@
+package lib
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptrace"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// RequestOptions controls all requests sent by a Client. OnResponse runs once
+// per final response, before copying its body. It must not read or close the
+// body and must be safe for concurrent use if Do is called concurrently.
+type RequestOptions struct {
+	Method      string
+	Headers     http.Header
+	Body        string
+	Timeout     time.Duration
+	Fresh       bool
+	Protocol    string
+	Compression bool
+	TagParam    string
+	OnResponse  func(*http.Response) error `json:"-"`
+}
+
+// Sample records one request. FirstByte and Total include redirects. Connection
+// details and phase timings refer to the final hop. Zero means a phase was not
+// observed. Bytes counts body bytes delivered after any automatic decompression.
+// With ViaProxy, RemoteAddr and IPFamily identify the proxy peer. URL omits
+// credentials, fragments and, on transport or output failure, query parameters.
+type Sample struct {
+	StartedAt   time.Time     `json:"startedAt"`
+	URL         string        `json:"url"`
+	Status      int           `json:"status"`
+	StatusText  string        `json:"-"`
+	Headers     http.Header   `json:"-"`
+	Protocol    string        `json:"protocol,omitempty"`
+	Bytes       int64         `json:"bytes"`
+	FirstByte   time.Duration `json:"firstByteNs,omitempty"`
+	Total       time.Duration `json:"totalNs"`
+	DNS         time.Duration `json:"dnsNs,omitempty"`
+	Connect     time.Duration `json:"connectNs,omitempty"`
+	TLS         time.Duration `json:"tlsNs,omitempty"`
+	Reused      bool          `json:"reused"`
+	RemoteAddr  string        `json:"remoteAddr,omitempty"`
+	IPFamily    string        `json:"ipFamily,omitempty"`
+	ViaProxy    bool          `json:"viaProxy,omitempty"`
+	CFRay       string        `json:"cfRay,omitempty"`
+	CacheStatus string        `json:"cacheStatus,omitempty"`
+	Error       string        `json:"error,omitempty"`
+	ErrorDetail string        `json:"errorDetail,omitempty"`
+}
+
+// OK reports whether a 2xx response was fully received and written.
+func (s Sample) OK() bool {
+	return s.Error == "" && s.Status >= 200 && s.Status < 300
+}
+
+// Client owns a connection pool and an immutable request template.
+type Client struct {
+	transport *clientTransport
+	template  *http.Request
+	opts      RequestOptions
+}
+
+type clientTransport struct {
+	*http.Transport
+	strictH2   bool
+	tunnelOnce sync.Once
+	tunnel     *http.Transport
+}
+
+func (t *clientTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if t.strictH2 && t.Proxy != nil {
+		proxy, err := t.Proxy(req)
+		if err == nil && proxy != nil && proxy.Scheme == "https" {
+			// net/http normally applies the same TLS config to the proxy and
+			// the origin. CONNECT needs HTTP/1.1 on the outer TLS connection.
+			// Only that first dial uses this separate, verified TLS config.
+			// The inner handshake still runs the strict h2 check before sending.
+			t.tunnelOnce.Do(func() {
+				t.tunnel = t.Transport.Clone()
+				// ProxyFromEnvironment uses a single HTTPS proxy. Pin this dialer
+				// to that proxy so it can never be used for a direct connection.
+				t.tunnel.Proxy = http.ProxyURL(proxy)
+				t.tunnel.DialTLSContext = (&tls.Dialer{
+					NetDialer: &net.Dialer{Timeout: t.TLSHandshakeTimeout},
+					Config:    &tls.Config{RootCAs: t.TLSClientConfig.RootCAs},
+				}).DialContext
+			})
+			return t.tunnel.RoundTrip(req)
+		}
+	}
+	return t.Transport.RoundTrip(req)
+}
+
+func (t *clientTransport) CloseIdleConnections() {
+	t.Transport.CloseIdleConnections()
+	if t.tunnel != nil {
+		t.tunnel.CloseIdleConnections()
+	}
+}
+
+var errHTTP2 = errors.New("HTTP/2 over TLS required")
+
+// ValidateTarget checks whether the request can be prepared without dialing.
+func (opts RequestOptions) ValidateTarget(target string) error {
+	_, err := opts.template(target)
+	return err
+}
+
+func (opts RequestOptions) template(target string) (*http.Request, error) {
+	if opts.Method == "" && opts.Body != "" {
+		opts.Method = http.MethodPost
+	}
+	req, err := http.NewRequest(opts.Method, target, strings.NewReader(opts.Body))
+	if err != nil {
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			return nil, errors.New("invalid target URL")
+		}
+		return nil, err
+	}
+	if (req.URL.Scheme != "http" && req.URL.Scheme != "https") || req.URL.Hostname() == "" {
+		return nil, errors.New("expected an http:// or https:// URL with a host")
+	}
+	switch opts.Protocol {
+	case "", "auto", "http/1.1":
+	case "h2":
+		if req.URL.Scheme != "https" {
+			return nil, errHTTP2
+		}
+	default:
+		return nil, fmt.Errorf("invalid protocol %q, expected auto, http/1.1 or h2", opts.Protocol)
+	}
+	for name, values := range opts.Headers {
+		for _, value := range values {
+			req.Header.Add(name, value)
+		}
+	}
+	if host := req.Header.Get("Host"); host != "" {
+		req.Host = host
+		req.Header.Del("Host")
+	}
+	if opts.Body != "" && req.Header.Get("Content-Type") == "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if opts.TagParam != "" {
+		query, err := url.ParseQuery(req.URL.RawQuery)
+		if err != nil {
+			return nil, errors.New("cannot tag a malformed query string")
+		}
+		if query.Has(opts.TagParam) {
+			query.Del(opts.TagParam)
+			req.URL.RawQuery = query.Encode()
+		}
+		if req.URL.RawQuery != "" {
+			req.URL.RawQuery += "&"
+		}
+		req.URL.RawQuery += url.QueryEscape(opts.TagParam) + "="
+	}
+	return req, nil
+}
+
+// NewClient validates the target and sizes the connection pool. The default
+// timeout is 10 seconds, including redirects and body reads.
+func NewClient(target string, opts RequestOptions, concurrency int) (*Client, error) {
+	if concurrency < 1 {
+		return nil, errors.New("connections must be at least 1")
+	}
+	if opts.Timeout < 0 {
+		return nil, errors.New("timeout cannot be negative")
+	}
+	if opts.Timeout == 0 {
+		opts.Timeout = 10 * time.Second
+	}
+	req, err := opts.template(target)
+	if err != nil {
+		return nil, err
+	}
+	transport := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           (&net.Dialer{Timeout: opts.Timeout, KeepAlive: 30 * time.Second}).DialContext,
+		TLSClientConfig:       &tls.Config{},
+		TLSHandshakeTimeout:   opts.Timeout,
+		ExpectContinueTimeout: time.Second,
+		MaxConnsPerHost:       concurrency,
+		MaxIdleConns:          concurrency,
+		MaxIdleConnsPerHost:   concurrency,
+		IdleConnTimeout:       90 * time.Second,
+		DisableCompression:    !opts.Compression,
+		DisableKeepAlives:     opts.Fresh,
+		ForceAttemptHTTP2:     opts.Protocol != "http/1.1",
+	}
+	if opts.Protocol == "h2" {
+		// Reject fallback before sending a request, including non-idempotent bodies.
+		transport.TLSClientConfig.VerifyConnection = func(cs tls.ConnectionState) error {
+			if cs.NegotiatedProtocol != "h2" {
+				return errHTTP2
+			}
+			return nil
+		}
+	}
+	return &Client{
+		transport: &clientTransport{Transport: transport, strictH2: opts.Protocol == "h2"},
+		template:  req,
+		opts:      opts,
+	}, nil
+}
+
+// Close releases idle connections. Call it after all requests have completed.
+func (c *Client) Close() {
+	c.transport.CloseIdleConnections()
+}
+
+// Do streams the response to body, or discards it when body is nil. Concurrent
+// callers may share a Client. Only tagged requests use sequence.
+func (c *Client) Do(ctx context.Context, sequence int, body io.Writer) Sample {
+	ctx, cancel := context.WithTimeout(ctx, c.opts.Timeout)
+	defer cancel()
+
+	req := c.template.Clone(ctx)
+	if c.opts.Body != "" {
+		// NewRequest captures a strings.Reader, so replay cannot fail.
+		req.Body, _ = req.GetBody()
+	}
+	if c.opts.TagParam != "" {
+		req.URL.RawQuery += strconv.Itoa(sequence)
+	}
+	transport := c.transport
+	if c.opts.Fresh {
+		// DisableKeepAlives alone still allows concurrent HTTP/2 requests
+		// to acquire the same connection before its first stream starts.
+		transport = &clientTransport{Transport: transport.Clone(), strictH2: transport.strictH2}
+		defer transport.CloseIdleConnections()
+	}
+	start := time.Now()
+	trace := &hopTrace{}
+	req = req.WithContext(httptrace.WithClientTrace(ctx, trace.hooks(start)))
+	client := http.Client{Transport: transport}
+	client.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		if c.opts.Protocol == "h2" && next.URL.Scheme != "https" {
+			return errHTTP2
+		}
+		// Use a separate trace for each hop. Earlier dials may still be finishing.
+		trace = &hopTrace{}
+		*next = *next.WithContext(httptrace.WithClientTrace(ctx, trace.hooks(start)))
+		req = next
+		return nil
+	}
+
+	resp, err := client.Do(req)
+	s := trace.snapshot()
+	s.StartedAt = start.UTC()
+	if resp != nil {
+		s.Status, s.StatusText, s.Protocol = resp.StatusCode, resp.Status, resp.Proto
+		s.Headers = resp.Header
+		s.CFRay = resp.Header.Get("CF-Ray")
+		s.CacheStatus = resp.Header.Get("CF-Cache-Status")
+	}
+	if err == nil {
+		if c.opts.OnResponse != nil {
+			err = c.opts.OnResponse(resp)
+			if err != nil {
+				s.Error = "output"
+			}
+		}
+		// After a 101 the body is a live upgraded socket. It has no HTTP
+		// message boundary and is no longer covered by the request deadline.
+		if err == nil && resp.StatusCode != http.StatusSwitchingProtocols {
+			if body == nil {
+				s.Bytes, err = io.Copy(io.Discard, resp.Body)
+			} else {
+				out := &responseOutput{Writer: body}
+				s.Bytes, err = io.Copy(out, resp.Body)
+				if out.failed {
+					s.Error = "output"
+				}
+			}
+		}
+		if closeErr := resp.Body.Close(); err == nil {
+			err = closeErr
+		}
+	}
+	s.Total = time.Since(start)
+	target := *req.URL
+	target.User, target.Fragment, target.RawFragment = nil, "", ""
+	// ProxyFromEnvironment is stable for the process. Resolve the final hop
+	// after redirects, including on pooled connections and NO_PROXY bypasses.
+	if s.RemoteAddr != "" && transport.Proxy != nil {
+		proxy, proxyErr := transport.Proxy(req)
+		s.ViaProxy = proxyErr == nil && proxy != nil
+	}
+	if err != nil {
+		target.RawQuery, target.ForceQuery = "", false
+		if s.Error == "" {
+			s.Error = requestError(err, s.Status != 0)
+		}
+		// net/http wraps transport failures with the request URL, including
+		// credentials and query parameters that do not belong in diagnostics.
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			err = urlErr.Err
+			// net/http quotes the entire malformed Location in an untyped
+			// parse error, including relative paths and scheme-relative URLs.
+			if strings.HasPrefix(err.Error(), "failed to parse Location header") {
+				s.Error = "redirect"
+				err = errors.New("invalid redirect location")
+			} else if strings.Contains(err.Error(), "//") || strings.Contains(err.Error(), "?") {
+				err = errors.New("request failed, URL omitted")
+			}
+		}
+		s.ErrorDetail = err.Error()
+	}
+	s.URL = target.String()
+	return s
+}
+
+// Distinguish a broken output stream from an incomplete download.
+type responseOutput struct {
+	io.Writer
+	failed bool
+}
+
+func (w *responseOutput) Write(p []byte) (int, error) {
+	n, err := w.Writer.Write(p)
+	w.failed = err != nil || n != len(p)
+	return n, err
+}
+
+func requestError(err error, hasResponse bool) string {
+	var netErr net.Error
+	var dnsErr *net.DNSError
+	var certErr *tls.CertificateVerificationError
+	var tlsErr tls.RecordHeaderError
+	var opErr *net.OpError
+	var urlErr *url.Error
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &netErr) && netErr.Timeout():
+		return "timeout"
+	case errors.Is(err, errHTTP2):
+		return "protocol"
+	case errors.As(err, &dnsErr):
+		return "dns"
+	case errors.As(err, &certErr), errors.As(err, &tlsErr), errors.Is(err, http.ErrSchemeMismatch):
+		return "tls"
+	case errors.As(err, &opErr), errors.Is(err, io.EOF):
+		return "connection"
+	case hasResponse && errors.As(err, &urlErr):
+		return "redirect"
+	case hasResponse:
+		return "body"
+	default:
+		return "request"
+	}
+}
+
+// Trace callbacks may overlap or arrive after RoundTrip returns. Only publish a
+// snapshot, and match parallel TCP attempts by address (Happy Eyeballs).
+type hopTrace struct {
+	mu                 sync.Mutex
+	sample             Sample
+	dnsStart, tlsStart time.Time
+	dials              map[string]time.Time
+}
+
+func (t *hopTrace) snapshot() Sample {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	s := t.sample
+	if s.Reused {
+		// Concurrent speculative dials did not supply this connection.
+		s.DNS, s.Connect, s.TLS = 0, 0, 0
+	}
+	return s
+}
+
+func (t *hopTrace) hooks(start time.Time) *httptrace.ClientTrace {
+	return &httptrace.ClientTrace{
+		DNSStart: func(httptrace.DNSStartInfo) {
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			t.dnsStart = time.Now()
+		},
+		DNSDone: func(httptrace.DNSDoneInfo) {
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			if !t.dnsStart.IsZero() {
+				t.sample.DNS = time.Since(t.dnsStart)
+			}
+		},
+		ConnectStart: func(_, addr string) {
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			if t.dials == nil {
+				t.dials = make(map[string]time.Time)
+			}
+			t.dials[addr] = time.Now()
+		},
+		ConnectDone: func(_, addr string, err error) {
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			if at, ok := t.dials[addr]; ok && err == nil && t.sample.Connect == 0 {
+				t.sample.Connect = time.Since(at)
+			}
+			delete(t.dials, addr)
+		},
+		TLSHandshakeStart: func() {
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			t.tlsStart = time.Now()
+		},
+		TLSHandshakeDone: func(tls.ConnectionState, error) {
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			if !t.tlsStart.IsZero() {
+				t.sample.TLS = time.Since(t.tlsStart)
+			}
+		},
+		GotConn: func(info httptrace.GotConnInfo) {
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			t.sample.Reused = info.Reused
+			addr := info.Conn.RemoteAddr()
+			t.sample.RemoteAddr = addr.String()
+			if tcp, ok := addr.(*net.TCPAddr); ok {
+				t.sample.IPFamily = "ipv6"
+				if tcp.IP.To4() != nil {
+					t.sample.IPFamily = "ipv4"
+				}
+			}
+		},
+		GotFirstResponseByte: func() {
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			if t.sample.FirstByte == 0 {
+				t.sample.FirstByte = time.Since(start)
+			}
+		},
+	}
+}
