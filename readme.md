@@ -152,7 +152,8 @@ an HTTP failure. Timings include redirects. DNS, TCP, TLS and reuse describe the
 final hop. A socket is fresh on first acquisition, even if another request
 started its dial. A warm-up or failed request can use it first. Setup timings
 are omitted when htp cannot tie them to that attempt, including when it
-borrows a socket or retries on another one. When `viaProxy` is true,
+borrows a socket or retries on another one. Strict HTTP/2 through an HTTPS
+proxy uses Go's reuse flag and omits setup timings. When `viaProxy` is true,
 the connected peer can be the proxy. Byte counts reflect data delivered to
 the reader after any transparent decompression, excluding headers.
 
