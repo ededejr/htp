@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -35,9 +34,9 @@ type Batch struct {
 	Samples []lib.Sample  `json:"samples"`
 }
 
-// decodeBatch reads one htp --json record per request. The runner has
+// DecodeBatch reads one htp --json record per request. The runner has
 // already verified placement, so only it supplies the region.
-func decodeBatch(data []byte, region string, count int) (Batch, error) {
+func DecodeBatch(data []byte, region string, count int) (Batch, error) {
 	if count < 1 {
 		return Batch{}, errors.New("expected at least one probe sample")
 	}
@@ -159,57 +158,57 @@ func (p Plan) Validate() error {
 	return nil
 }
 
-// Measure runs sequentially in one process, sharing the same client as htp bench.
+// Measure applies the same validation locally as for a remote batch.
 func (p Plan) Measure(ctx context.Context, region string) (Batch, error) {
-	if err := p.Validate(); err != nil {
+	data, err := p.MeasureJSON(ctx)
+	if err != nil {
 		return Batch{}, err
+	}
+	return DecodeBatch(data, region, p.Count)
+}
+
+// MeasureJSON runs one sequential plan. Encode each sample immediately so a
+// target cannot fill the worker's memory with large headers across attempts.
+func (p Plan) MeasureJSON(ctx context.Context) ([]byte, error) {
+	if err := p.Validate(); err != nil {
+		return nil, err
 	}
 	client, err := lib.NewClient(p.Target, lib.RequestOptions{
 		Protocol: p.Protocol, Timeout: p.Timeout, Fresh: p.Fresh, Compression: p.Compression,
 	}, 1)
 	if err != nil {
-		return Batch{}, err
+		return nil, err
 	}
 	defer client.Close()
-	samples := make([]lib.Sample, 0, p.Count)
+	var data bytes.Buffer
+	enc := json.NewEncoder(&data)
 	for i := 0; i < p.Count; i++ {
 		if i > 0 && p.Interval > 0 {
 			select {
 			case <-ctx.Done():
-				return Batch{}, ctx.Err()
+				return nil, ctx.Err()
 			case <-time.After(p.Interval):
 			}
 		}
 		if ctx.Err() != nil {
-			return Batch{}, ctx.Err()
+			return nil, ctx.Err()
 		}
 		sample := client.Do(ctx, i+1, nil)
 		sample.Headers = nil
-		samples = append(samples, sample)
+		if err := enc.Encode(sample); err != nil {
+			return nil, err
+		}
+		if data.Len() > MaxResultBytes {
+			return nil, errors.New("probe results exceed 2 MiB")
+		}
 	}
-	batch, err := measuredBatch(region, samples)
-	if err != nil {
-		return Batch{}, err
-	}
-	return batch, ctx.Err()
+	return data.Bytes(), ctx.Err()
 }
 
-// Runner verifies the requested placement and returns htp's JSON lines.
+// Runner verifies placement and validates the batch before acknowledging it.
+// A cleanup failure can return both a complete batch and an error.
 type Runner interface {
-	Run(ctx context.Context, region string, plan Plan) ([]byte, error)
-}
-
-// Command builds the argument vector for the standard htp image.
-func (p Plan) Command() []string {
-	command := []string{"/htp", p.Target, "--count", strconv.Itoa(p.Count), "--json",
-		"--interval", p.Interval.String(), "--timeout", p.Timeout.String(), "--protocol", p.Protocol}
-	if p.Fresh {
-		command = append(command, "--fresh")
-	}
-	if p.Compression {
-		command = append(command, "--compression")
-	}
-	return command
+	Run(ctx context.Context, region string, plan Plan) (Batch, error)
 }
 
 // Run executes a bounded number of Machines in parallel and reports results in input order.
@@ -242,13 +241,7 @@ func (p Plan) Run(ctx context.Context, runner Runner, regions []string, parallel
 					results[i] = Result{Requested: region, Error: ctx.Err().Error()}
 					continue
 				}
-				data, err := runner.Run(ctx, region, p)
-				var b Batch
-				if len(data) > 0 || err == nil {
-					var decodeErr error
-					b, decodeErr = decodeBatch(data, region, p.Count)
-					err = errors.Join(err, decodeErr)
-				}
+				b, err := runner.Run(ctx, region, p)
 				results[i] = b.Result(region)
 				if err != nil {
 					results[i].Error = err.Error()

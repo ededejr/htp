@@ -1,8 +1,13 @@
 # Run htp on Fly Machines
 
-Run these commands from the repository root. The [Dockerfile](../../Dockerfile)
-builds the ordinary htp CLI. Use the Fly CLI for a single job or the optional
-Go program in this directory for a combined report.
+Run these commands from the repository root. The [controller](main.go) runs
+on your computer. Each region gets one disposable [worker](worker/main.go)
+that measures the URL and returns a batch over Fly’s
+[private network](https://fly.io/docs/networking/private-networking/).
+
+Use the [worker image](Dockerfile) and controller from the same checkout.
+The ordinary [htp image](../../Dockerfile) remains a standalone CLI. It
+writes to stdout and has no results endpoint.
 
 ## Preview the regional run
 
@@ -15,7 +20,8 @@ the plan covers six locations, five GETs per location and a 250 ms pause
 between GETs. Each request has a five-second timeout.
 
 To check the report format on this computer, run the following command. It
-makes three real requests from here without creating a Machine.
+makes three real requests from here without creating a Machine. Local and
+remote runs share a 2 MiB limit on the encoded batch for each region.
 
 ```sh
 go run ./examples/fly https://edede.com/ --local --fresh -n 3 --json
@@ -23,42 +29,36 @@ go run ./examples/fly https://edede.com/ --local --fresh -n 3 --json
 
 ## Prepare Fly once
 
-Use a dedicated app with no secrets and a trusted image built from this checkout.
-Machines inherit the app's secrets. Fly stores the command and the JSON
-output in logs, including URLs and response metadata. Use public URLs
-without credentials or sensitive query parameters. The regional runner
-only sends GETs.
-The build and Machines may incur [Fly charges](https://docs.fly.io/about/pricing).
+Remote runs need `fly` on PATH, WireGuard connectivity and a Unix socket
+in the local temporary directory. These instructions were tested with
+flyctl 0.4.59 on macOS. Run `fly auth login` first.
 
-After signing in with `fly auth login`, choose a unique app name. Build and
-push the probe image without deploying a persistent service.
+Use a dedicated app with no secrets, services or public IPs. Machines
+inherit app secrets, and the target URL is visible in the Machine’s
+configuration. Use a trusted image and a public URL without credentials
+or sensitive query parameters. Builds and Machines can incur
+[Fly charges](https://fly.io/docs/about/pricing/).
+
+Choose a unique app name. Give the app its own private network to isolate
+it from other apps in the organization. Build and push the worker without
+deploying a service.
 
 ```sh
 export HTP_FLY_APP="your-unique-probe-app"
-fly apps create "$HTP_FLY_APP"
-export HTP_FLY_IMAGE="registry.fly.io/$HTP_FLY_APP:probe-v1"
-fly deploy . --config examples/fly/fly.toml --app "$HTP_FLY_APP" --remote-only --build-only --push --image-label probe-v1
+fly apps create "$HTP_FLY_APP" --network "$HTP_FLY_APP"
+export HTP_FLY_IMAGE="registry.fly.io/$HTP_FLY_APP:worker-v1"
+fly deploy . --config examples/fly/fly.toml --app "$HTP_FLY_APP" --remote-only --build-only --push --image-label worker-v1
 ```
 
-Alternatively, replace the last command with a local Docker build and push.
+For a local Docker build, replace the last command with the following.
 
 ```sh
 fly auth docker
-docker buildx build --pull --platform linux/amd64 --push -t "$HTP_FLY_IMAGE" .
+docker buildx build --pull --platform linux/amd64 --push -f examples/fly/Dockerfile -t "$HTP_FLY_IMAGE" .
 ```
 
-Use a new image label for updated builds. Republish the image if Fly removes
-an unused tag.
-
-## Run a single Fly job
-
-With the image pushed, choose a region and pass htp arguments after `--`.
-The CLI prints the Machine ID. Use it to read probe output from Fly logs.
-
-```sh
-fly machine run -a "$HTP_FLY_APP" -r iad --rm "$HTP_FLY_IMAGE" -- https://edede.com/ --count 5 --interval 1s --json
-fly logs -a "$HTP_FLY_APP" --machine MACHINE_ID --no-tail
-```
+Use a new tag for each image update. Check `fly ips list -a "$HTP_FLY_APP"`
+to verify that the app has no public IPs.
 
 ## Run the regional controller
 
@@ -80,20 +80,29 @@ fly machine list -a "$HTP_FLY_APP"
 unset FLY_API_TOKEN
 ```
 
-Use the current controller with the `scratch` image. Older controllers
-expect a sleep utility that the image no longer includes.
+## How results stay private
 
 The controller uses the [Machines API](https://docs.fly.io/machines/api/machines-resource)
-to create a stopped Machine and check its region. It starts the ordinary
-`/htp URL --count N --json` command once. Fly removes the Machine when
-htp exits. No shell, public service or persistent volume is needed.
+to create a stopped Machine with no services or restarts. It checks the
+region and private IPv6 address, then starts [fly proxy](https://docs.fly.io/flyctl/cmd/fly_proxy)
+to that specific address over WireGuard. The local end is a Unix socket in
+a private temporary directory. The controller starts the Machine only
+after the proxy binds the socket.
 
-After exit, the controller checks the exit event and reads the Machine's
-[Fly logs](https://docs.fly.io/monitoring/logs-api-options). Fly treats this
-log endpoint as internal. Delivery can lag or lose entries. The controller
-retries reads for up to 15 seconds without repeating GETs to the target.
-It accepts complete batches on exit 0 or 2. Missing or malformed samples
-produce a regional error and no timing summary for that region.
+The worker checks its region, runs the plan once and holds up to 2 MiB of
+JSON Lines in memory. It binds only to its Fly private IPv6 address on port
+8080 after measuring. Other peers on the network may reach that socket.
+Both endpoints require a random token unique to the Machine. Only its
+SHA-256 digest goes into the Machine configuration.
+
+The controller retries interrupted `GET /results` reads without repeating
+the target requests. It validates the sample count and timings before
+sending `POST /ack`. The worker exits after acknowledgment or 45 seconds
+after measurement, and Fly removes the Machine. Missing or invalid batches
+produce a regional error. A lost acknowledgment or cleanup error preserves
+the verified samples and reports the error. There is no persistent result
+store. The compiled controller exits 2 when any attempt or region fails.
+`go run` reports that exit code in its diagnostic.
 
 On cancellation the controller requests forced deletion. If it loses the
 creation response or stops before launch, a stopped Machine can remain.

@@ -10,14 +10,18 @@ Read the [principles](../references/principles.md) and
 
 - **Binary.** [go.mod](../../../go.mod) sets the Go minimum. Check it against
   the [Dockerfile](../../../Dockerfile) builder when upgrading. Build the
-  root package. The example is a second executable. Inspect the root's
-  dependency list for accidental imports of the controller.
+  root package. The Fly example builds a controller and a worker.
+  Inspect the root dependency list for accidental imports of either.
 - **Container.** The builder runs on the build platform and cross-compiles
   for the target with CGO disabled. New build inputs must pass both
   [.dockerignore](../../../.dockerignore) and the Dockerfile's explicit
   copy steps. Keep the runtime non-root with HTTPS trust roots, an `/htp`
   entrypoint and help by default. The `scratch` image contains the static
   binary and the builder's CA bundle. Test HTTPS without assuming a shell.
+- **Regional worker.** Build [its Dockerfile](../../../examples/fly/Dockerfile)
+  with the repository root as context. Keep `/htp-worker` and the CA bundle
+  in a separate non-root scratch image. See the [Fly runbook](../../../examples/fly/README.md)
+  for the private network, image tag and controller prerequisites.
 - **Archives.** [.goreleaser.yaml](../../../.goreleaser.yaml) defines target
   systems, archive names and checksum output. Its pre-build hooks run
   module tidy and generation. Review any resulting diff. Keep generated
