@@ -166,6 +166,7 @@ func TestRejectInvalidPlansBeforeSendingWrites(t *testing.T) {
 		{"loadtest", server.URL, "-n", "1", "--duration", "0s"},
 		{"compare", server.URL, server.URL + "?bad=%zz", "--tag-param", "seq", "--warmup", "1", "-n", "2"},
 		{"compare", server.URL, "http://127.0.0.1:65536", "--rounds", "2", "--warmup", "1", "-n", "2"},
+		{"compare", server.URL, "http://127.0.0.1:/", "--warmup", "1", "-n", "1"},
 		{"compare", server.URL, server.URL + "?q=two words", "--warmup", "1", "-n", "1"},
 		{"compare", server.URL, server.URL + "?q=two words", "--tag-param", "q", "-n", "1"},
 		{server.URL, "-H", "Host: https://example.invalid"},

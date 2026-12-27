@@ -178,16 +178,15 @@ func (opts RequestOptions) template(target string) (*http.Request, error) {
 	if opts.Method == "" && opts.Body != "" {
 		opts.Method = http.MethodPost
 	}
+	// NewRequest strips an empty port. Validate the supplied authority
+	// before it can silently switch to the scheme's default port.
+	u, err := url.Parse(target)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || !validAuthority(u) {
+		return nil, errors.New("expected an HTTP or HTTPS URL with a host and optional port from 1 to 65535")
+	}
 	req, err := http.NewRequest(opts.Method, target, strings.NewReader(opts.Body))
 	if err != nil {
-		var urlErr *url.Error
-		if errors.As(err, &urlErr) {
-			return nil, errors.New("invalid target URL")
-		}
 		return nil, err
-	}
-	if (req.URL.Scheme != "http" && req.URL.Scheme != "https") || !validAuthority(req.URL) {
-		return nil, errors.New("expected an HTTP or HTTPS URL with a host and optional port from 1 to 65535")
 	}
 	if strings.Contains(req.URL.RawQuery, " ") {
 		return nil, errors.New("escape spaces in the query string as %20 or +")
