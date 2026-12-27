@@ -1,83 +1,96 @@
 package cmd
 
 import (
+	"encoding/json"
 	"fmt"
+	"net/url"
+	"time"
 
 	"github.com/ededejr/htp/lib"
 	"github.com/spf13/cobra"
 )
-
-type compareJSONOutput struct {
-	Delta compareResult `json:"delta"`
-	Left  labeledResult `json:"left"`
-	Right labeledResult `json:"right"`
-}
-
-type compareResult = lib.CompareSummary
 
 type labeledResult struct {
 	Label   string          `json:"label"`
 	Summary lib.LoadSummary `json:"summary"`
 }
 
-var compareFlags loadCmdFlags
-
-func init() {
-	addLoadFlags(compareCmd, &compareFlags, loadCmdDefaults{
-		DefaultDuration: benchmarkDefaultDuration,
-		DefaultMeasure:  lib.MeasureHeaders,
-	})
-	rootCmd.AddCommand(compareCmd)
+type comparison struct {
+	Settings runSettings         `json:"settings"`
+	Left     labeledResult       `json:"left"`
+	Right    labeledResult       `json:"right"`
+	Delta    *lib.CompareSummary `json:"delta"`
+	Rounds   int                 `json:"rounds"`
 }
 
-var compareCmd = &cobra.Command{
-	Use:   "compare [left-url] [right-url]",
-	Short: "Benchmark two endpoints with the same settings and show the delta",
-	Long:  "Benchmark two endpoints with the same settings and show the delta.",
-	Args:  cobra.ExactArgs(2),
-	RunE: func(cmd *cobra.Command, args []string) error {
-		leftPlan, err := buildLoadPlan(args[0], compareFlags, loadCmdDefaults{
-			DefaultDuration: benchmarkDefaultDuration,
-			DefaultMeasure:  lib.MeasureHeaders,
-		})
-		if err != nil {
-			return err
-		}
-
-		rightPlan, err := buildLoadPlan(args[1], compareFlags, loadCmdDefaults{
-			DefaultDuration: benchmarkDefaultDuration,
-			DefaultMeasure:  lib.MeasureHeaders,
-		})
-		if err != nil {
-			return err
-		}
-
-		_, leftSummary, err := runAndSummarize(leftPlan)
-		if err != nil {
-			return err
-		}
-
-		_, rightSummary, err := runAndSummarize(rightPlan)
-		if err != nil {
-			return err
-		}
-
-		delta := lib.CompareSummaries(leftSummary, rightSummary)
-		if compareFlags.JSON {
-			return printJSON(compareJSONOutput{
-				Delta: delta,
-				Left: labeledResult{
-					Label:   args[0],
-					Summary: leftSummary,
-				},
-				Right: labeledResult{
-					Label:   args[1],
-					Summary: rightSummary,
-				},
-			})
-		}
-
-		fmt.Println(lib.FormatCompare(args[0], leftSummary, args[1], rightSummary, delta))
-		return nil
-	},
+func newCompareCommand() *cobra.Command {
+	var opts loadCmdFlags
+	var rounds int
+	cmd := &cobra.Command{
+		Use: "compare [left-url] [right-url]", Short: "Compare targets under the same settings", Args: cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if rounds < 1 {
+				return fmt.Errorf("rounds must be positive")
+			}
+			var plans [2]lib.LoadPlan
+			for i, target := range args {
+				plan, err := opts.plan(cmd, target)
+				if err != nil {
+					return err
+				}
+				plans[i] = plan
+			}
+			// Alternate starting side and merge the distributions, never the percentiles.
+			var snapshots [2]lib.LoadSnapshot
+			var elapsed [2]time.Duration
+			for r := 0; r < rounds; r++ {
+				for _, i := range []int{r % 2, 1 - r%2} {
+					snap, d, err := lib.RunLoadTestContext(cmd.Context(), plans[i])
+					if err != nil {
+						return err
+					}
+					if r == 0 {
+						snapshots[i] = snap
+					} else {
+						snapshots[i] = lib.MergeSnapshots([]lib.LoadSnapshot{snapshots[i], snap})
+						// These runs were sequential, so their concurrency does not add.
+						snapshots[i].Connections = snap.Connections
+					}
+					elapsed[i] += d
+				}
+			}
+			side := func(i int) labeledResult {
+				u, _ := url.Parse(args[i]) // Both targets passed validation.
+				u.User = nil
+				return labeledResult{Label: u.String(), Summary: lib.SummarizeSnapshot(snapshots[i], elapsed[i])}
+			}
+			result := comparison{Settings: settings(plans[0]), Left: side(0), Right: side(1), Rounds: rounds}
+			l, r := result.Left.Summary, result.Right.Summary
+			if l.Successes > 0 && r.Successes > 0 {
+				delta := lib.CompareSummaries(l, r)
+				result.Delta = &delta
+			}
+			out := cmd.OutOrStdout()
+			var err error
+			switch {
+			case opts.request.JSON:
+				err = json.NewEncoder(out).Encode(result)
+			case result.Delta == nil:
+				_, err = fmt.Fprintf(out, "%s\n%s\n%s\n%s\nNo comparison available. Both sides need successful requests.\n",
+					result.Left.Label, lib.FormatSummary(l), result.Right.Label, lib.FormatSummary(r))
+			default:
+				_, err = fmt.Fprintln(out, lib.FormatCompare(result.Left.Label, l, result.Right.Label, r, *result.Delta))
+			}
+			if err != nil {
+				return err
+			}
+			if result.Delta == nil || l.Failures > 0 || r.Failures > 0 {
+				return errMeasurements
+			}
+			return nil
+		},
+	}
+	addLoadFlags(cmd, &opts, lib.MeasureHeaders)
+	cmd.Flags().IntVar(&rounds, "rounds", 1, "Pairs to run, alternating which target goes first")
+	return cmd
 }

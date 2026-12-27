@@ -1,336 +1,227 @@
 package cmd
 
 import (
-	"crypto/tls"
+	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/httptrace"
 	"net/textproto"
 	"net/url"
-	"os"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/ededejr/htp/lib"
+	"github.com/spf13/cobra"
 )
 
 type requestOptions struct {
-	Count    int
-	Data     string
-	Duration time.Duration
-	Headers  []string
-	Interval time.Duration
-	Method   string
-	Trace    bool
+	Count                            int
+	Duration, Interval, Timeout      time.Duration
+	Method, Data, Protocol, TagParam string
+	Headers                          []string
+	Trace, JSON, Fresh, Compression  bool
 }
 
 type requestConfig struct {
-	Count    int
-	Data     string
-	Duration time.Duration
-	Headers  http.Header
-	Interval time.Duration
-	Method   string
-	Target   string
-	Trace    bool
+	lib.RequestOptions
+	Target             string
+	Count              int
+	Duration, Interval time.Duration
+	Trace, JSON        bool
 }
 
-type requestResult struct {
-	Body      []byte
-	Connect   time.Duration
-	DNS       time.Duration
-	FirstByte time.Duration
-	Headers   http.Header
-	Status    string
-	TLS       time.Duration
-	Total     time.Duration
-	URL       string
+func addRequestFlags(cmd *cobra.Command, opts *requestOptions, direct bool) {
+	f := cmd.Flags()
+	f.StringVarP(&opts.Method, "method", "X", "", "HTTP method (GET, or POST with data)")
+	shorthand := ""
+	if direct {
+		shorthand = "d"
+	}
+	f.StringVarP(&opts.Data, "data", shorthand, "", "Request body (default content type application/json)")
+	f.StringArrayVarP(&opts.Headers, "header", "H", nil, "Request header 'Name: value' (repeatable)")
+	f.DurationVar(&opts.Timeout, "timeout", 10*time.Second, "Per-request deadline including body download")
+	f.StringVar(&opts.Protocol, "protocol", "auto", "HTTP protocol: auto, http/1.1 or h2")
+	f.BoolVar(&opts.Fresh, "fresh", false, "Open a new connection per request")
+	f.BoolVar(&opts.Compression, "compression", false, "Enable transparent gzip compression")
+	f.StringVar(&opts.TagParam, "tag-param", "", "Append a sequence number under this query key (changes cache keys)")
+	f.BoolVar(&opts.JSON, "json", false, "Emit JSON (one object per request for direct requests)")
 }
 
-var requestFlags requestOptions
-
-func init() {
-	rootCmd.Flags().StringVarP(&requestFlags.Method, "method", "X", "", "HTTP method to use")
-	rootCmd.Flags().StringVarP(&requestFlags.Data, "data", "d", "", "Request body to send")
-	rootCmd.Flags().StringArrayVarP(&requestFlags.Headers, "header", "H", nil, "Request header in 'Key: Value' format")
-	rootCmd.Flags().BoolVar(&requestFlags.Trace, "trace", false, "Measure request timings")
-	rootCmd.Flags().DurationVar(&requestFlags.Interval, "interval", 0, "Wait between repeated requests")
-	rootCmd.Flags().DurationVar(&requestFlags.Duration, "duration", 0, "Repeat requests for this long")
-	rootCmd.Flags().IntVarP(&requestFlags.Count, "count", "n", 0, "Repeat request this many times")
-}
-
-func buildRequestConfig(target string, options requestOptions) (requestConfig, error) {
-	if options.Count < 0 {
-		return requestConfig{}, fmt.Errorf("count must be zero or greater")
+func buildRequestConfig(target string, opts requestOptions) (requestConfig, error) {
+	if opts.Count < 0 || opts.Duration < 0 || opts.Interval < 0 {
+		return requestConfig{}, fmt.Errorf("count, duration and interval must be nonnegative")
 	}
-	if options.Duration < 0 {
-		return requestConfig{}, fmt.Errorf("duration must be zero or greater")
-	}
-	if options.Interval < 0 {
-		return requestConfig{}, fmt.Errorf("interval must be zero or greater")
-	}
-	if options.Count > 0 && options.Duration > 0 {
+	if opts.Count > 0 && opts.Duration > 0 {
 		return requestConfig{}, fmt.Errorf("count and duration are mutually exclusive")
 	}
-	if options.Interval > 0 && options.Count == 0 && options.Duration == 0 {
+	if opts.Interval > 0 && opts.Count == 0 && opts.Duration == 0 {
 		return requestConfig{}, fmt.Errorf("interval requires count or duration")
 	}
 	if err := validateRequestTarget(target); err != nil {
 		return requestConfig{}, err
 	}
-
-	headers, err := parseRequestHeaders(options.Headers)
-	if err != nil {
-		return requestConfig{}, err
+	headers := http.Header{}
+	for _, v := range opts.Headers {
+		key, value, ok := strings.Cut(v, ":")
+		key = textproto.CanonicalMIMEHeaderKey(strings.TrimSpace(key))
+		if !ok || key == "" {
+			return requestConfig{}, fmt.Errorf("expected a header of the form 'Name: value'")
+		}
+		headers.Add(key, strings.TrimSpace(value))
 	}
-
-	method := resolveRequestMethod(options.Method, options.Data)
-	if options.Data != "" && headers.Get("Content-Type") == "" {
+	method := strings.ToUpper(strings.TrimSpace(opts.Method))
+	if method == "" {
+		method = http.MethodGet
+		if opts.Data != "" {
+			method = http.MethodPost
+		}
+	}
+	if opts.Data != "" && headers.Get("Content-Type") == "" {
 		headers.Set("Content-Type", "application/json")
 	}
-
 	return requestConfig{
-		Count:    options.Count,
-		Data:     options.Data,
-		Duration: options.Duration,
-		Headers:  headers,
-		Interval: options.Interval,
-		Method:   method,
-		Target:   target,
-		Trace:    options.Trace,
+		RequestOptions: lib.RequestOptions{
+			Method: method, Headers: headers, Body: opts.Data, Timeout: opts.Timeout,
+			Fresh: opts.Fresh, Protocol: opts.Protocol, Compression: opts.Compression,
+			TagParam: opts.TagParam,
+		},
+		Target: target, Count: opts.Count, Duration: opts.Duration,
+		Interval: opts.Interval, Trace: opts.Trace, JSON: opts.JSON,
 	}, nil
 }
 
 func validateRequestTarget(target string) error {
-	parsed, err := url.Parse(target)
-	if err != nil {
-		return fmt.Errorf("invalid URL %q: %w", target, err)
+	u, err := url.Parse(target)
+	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return fmt.Errorf("expected an HTTP or HTTPS URL with a host")
 	}
-	if parsed.Scheme != "http" && parsed.Scheme != "https" {
-		return fmt.Errorf("invalid URL %q; expected http:// or https:// URL", target)
-	}
-	if parsed.Host == "" {
-		return fmt.Errorf("invalid URL %q; host is required", target)
-	}
-
 	return nil
 }
 
-func resolveRequestMethod(method string, data string) string {
-	if strings.TrimSpace(method) != "" {
-		return strings.ToUpper(strings.TrimSpace(method))
+func runRequestConfig(ctx context.Context, out io.Writer, cfg requestConfig) error {
+	if cfg.Timeout <= 0 {
+		return fmt.Errorf("timeout must be positive")
 	}
-	if data != "" {
-		return http.MethodPost
-	}
-	return http.MethodGet
-}
-
-func parseRequestHeaders(values []string) (http.Header, error) {
-	headers := http.Header{}
-	for _, value := range values {
-		key, rawValue, ok := strings.Cut(value, ":")
-		if !ok {
-			return nil, fmt.Errorf("invalid header %q; expected 'Key: Value'", value)
-		}
-
-		key = textproto.CanonicalMIMEHeaderKey(strings.TrimSpace(key))
-		rawValue = strings.TrimSpace(rawValue)
-		if key == "" {
-			return nil, fmt.Errorf("invalid header %q; header name cannot be empty", value)
-		}
-
-		headers.Add(key, rawValue)
-	}
-	return headers, nil
-}
-
-func runRequestConfig(config requestConfig) error {
-	if config.Count == 0 && config.Duration == 0 {
-		result, err := performRequest(config)
-		if err != nil {
-			return err
-		}
-		return printSingleRequestResult(config, result)
-	}
-
-	startedAt := time.Now()
-	deadline := startedAt.Add(config.Duration)
-	for iteration := 1; ; iteration++ {
-		if iteration > 1 {
-			if config.Count > 0 && iteration > config.Count {
-				return nil
+	repeat := cfg.Count > 0 || cfg.Duration > 0
+	var body io.Writer
+	if !repeat && !cfg.JSON && !cfg.Trace {
+		body = out
+		cfg.OnResponse = func(resp *http.Response) error {
+			if _, err := fmt.Fprintln(out, "Response status:", resp.Status); err != nil {
+				return err
 			}
-			if config.Duration > 0 && !time.Now().Before(deadline) {
-				return nil
+			if cfg.Method == http.MethodHead {
+				return printHeaders(out, resp.Header)
 			}
-			if config.Interval > 0 {
-				wait := config.Interval
-				if config.Duration > 0 {
-					remaining := time.Until(deadline)
-					if remaining <= 0 {
-						return nil
-					}
-					if wait > remaining {
-						wait = remaining
-					}
-				}
-				time.Sleep(wait)
-				if config.Duration > 0 && !time.Now().Before(deadline) {
-					return nil
-				}
-			}
-		}
-
-		result, err := performRequest(config)
-		if err != nil {
-			return err
-		}
-		if err := printRepeatedRequestResult(iteration, config, result); err != nil {
-			return err
+			return nil
 		}
 	}
-}
-
-func performRequest(config requestConfig) (requestResult, error) {
-	bodyReader := io.Reader(nil)
-	if config.Data != "" {
-		bodyReader = strings.NewReader(config.Data)
-	}
-
-	request, err := http.NewRequest(config.Method, config.Target, bodyReader)
+	client, err := lib.NewClient(cfg.Target, cfg.RequestOptions, 1)
 	if err != nil {
-		return requestResult{}, err
-	}
-	for key, values := range config.Headers {
-		for _, value := range values {
-			request.Header.Add(key, value)
-		}
-	}
-
-	result := requestResult{}
-	var startedAt time.Time
-	var dnsStartedAt time.Time
-	var connectStartedAt time.Time
-	var tlsStartedAt time.Time
-
-	trace := &httptrace.ClientTrace{
-		DNSStart: func(httptrace.DNSStartInfo) {
-			dnsStartedAt = time.Now()
-		},
-		DNSDone: func(httptrace.DNSDoneInfo) {
-			if !dnsStartedAt.IsZero() {
-				result.DNS = time.Since(dnsStartedAt)
-			}
-		},
-		ConnectStart: func(string, string) {
-			connectStartedAt = time.Now()
-		},
-		ConnectDone: func(string, string, error) {
-			if !connectStartedAt.IsZero() {
-				result.Connect = time.Since(connectStartedAt)
-			}
-		},
-		TLSHandshakeStart: func() {
-			tlsStartedAt = time.Now()
-		},
-		TLSHandshakeDone: func(tls.ConnectionState, error) {
-			if !tlsStartedAt.IsZero() {
-				result.TLS = time.Since(tlsStartedAt)
-			}
-		},
-		GotFirstResponseByte: func() {
-			if !startedAt.IsZero() {
-				result.FirstByte = time.Since(startedAt)
-			}
-		},
-	}
-
-	request = request.WithContext(httptrace.WithClientTrace(request.Context(), trace))
-	startedAt = time.Now()
-
-	response, err := http.DefaultClient.Do(request)
-	if err != nil {
-		return requestResult{}, err
-	}
-	defer response.Body.Close()
-
-	body, err := io.ReadAll(response.Body)
-	result.Total = time.Since(startedAt)
-	if err != nil {
-		return requestResult{}, err
-	}
-	if result.FirstByte <= 0 {
-		result.FirstByte = result.Total
-	}
-
-	result.Body = body
-	result.Headers = response.Header.Clone()
-	result.Status = response.Status
-	result.URL = response.Request.URL.String()
-
-	return result, nil
-}
-
-func printSingleRequestResult(config requestConfig, result requestResult) error {
-	if config.Trace {
-		fmt.Println(formatTrace(result))
-		return nil
-	}
-
-	fmt.Println("Response status:", result.Status)
-	if config.Method == http.MethodHead {
-		printResponseHeaders(result.Headers)
-		return nil
-	}
-	if len(result.Body) == 0 {
-		return nil
-	}
-
-	if _, err := os.Stdout.Write(result.Body); err != nil {
 		return err
 	}
-	if result.Body[len(result.Body)-1] != '\n' {
-		fmt.Println()
+	defer client.Close()
+	enc := json.NewEncoder(out)
+	deadline := time.Now().Add(cfg.Duration)
+	failed := false
+	for n := 1; ; n++ {
+		if n > 1 {
+			if !repeat || cfg.Count > 0 && n > cfg.Count {
+				break
+			}
+			wait := cfg.Interval
+			if cfg.Duration > 0 && time.Until(deadline) <= wait {
+				break
+			}
+			if wait > 0 {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(wait):
+				}
+			}
+			if cfg.Duration > 0 && !time.Now().Before(deadline) {
+				break
+			}
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		sample := client.Do(ctx, n, body)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if sample.Error == "output" {
+			return fmt.Errorf("write response: %s", sample.ErrorDetail)
+		}
+		failed = failed || !sample.OK()
+		switch {
+		case cfg.JSON:
+			err = enc.Encode(sample)
+		case cfg.Trace || repeat || sample.Error != "":
+			_, err = fmt.Fprintln(out, formatSample(n, sample, cfg.Trace))
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if failed {
+		return errMeasurements
 	}
 	return nil
 }
 
-func printRepeatedRequestResult(iteration int, config requestConfig, result requestResult) error {
-	if config.Trace {
-		fmt.Printf("[%d] %s first-byte=%s total=%s\n", iteration, result.Status, formatDuration(result.FirstByte), formatDuration(result.Total))
-		return nil
+func formatSample(n int, s lib.Sample, trace bool) string {
+	status := s.StatusText
+	if s.Error != "" {
+		status = fmt.Sprintf("%s %s %s", status, s.Error, s.ErrorDetail)
 	}
-
-	fmt.Printf("[%d] %s %s\n", iteration, result.Status, formatDuration(result.Total))
-	return nil
+	line := fmt.Sprintf("[%d] %s %s total=%s", n, strings.TrimSpace(status), s.Protocol, s.Total.Round(time.Microsecond))
+	if !trace {
+		return line
+	}
+	conn := "new"
+	if s.Reused {
+		conn = "reused"
+	}
+	line += "\n    " + s.URL
+	if s.RemoteAddr != "" {
+		if s.ViaProxy {
+			conn += " via proxy"
+		}
+		line += fmt.Sprintf(" %s %s (%s)", conn, s.RemoteAddr, s.IPFamily)
+	}
+	for _, phase := range []struct {
+		name string
+		d    time.Duration
+	}{
+		{"DNS", s.DNS}, {"TCP", s.Connect}, {"TLS", s.TLS}, {"first-byte", s.FirstByte},
+	} {
+		if phase.d > 0 {
+			line += fmt.Sprintf(" %s=%s", phase.name, phase.d.Round(time.Microsecond))
+		}
+	}
+	if s.CFRay != "" {
+		line += " cf-ray=" + s.CFRay
+	}
+	if s.CacheStatus != "" {
+		line += " cache=" + s.CacheStatus
+	}
+	return line
 }
 
-func formatTrace(result requestResult) string {
-	return strings.Join([]string{
-		"Trace:",
-		fmt.Sprintf("  URL: %s", result.URL),
-		fmt.Sprintf("  Response status: %s", result.Status),
-		fmt.Sprintf("  DNS lookup: %s", formatDuration(result.DNS)),
-		fmt.Sprintf("  TCP connection: %s", formatDuration(result.Connect)),
-		fmt.Sprintf("  TLS handshake: %s", formatDuration(result.TLS)),
-		fmt.Sprintf("  First byte: %s", formatDuration(result.FirstByte)),
-		fmt.Sprintf("  Total: %s", formatDuration(result.Total)),
-	}, "\n")
-}
-
-func printResponseHeaders(headers http.Header) {
-	fmt.Println("Response headers:")
-	keys := make([]string, 0, len(headers))
-	for key := range headers {
+func printHeaders(out io.Writer, h http.Header) error {
+	keys := make([]string, 0, len(h))
+	for key := range h {
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
 	for _, key := range keys {
-		fmt.Printf("%s: %s\n", key, strings.Join(headers.Values(key), ", "))
+		if _, err := fmt.Fprintf(out, "%s: %s\n", key, strings.Join(h.Values(key), ", ")); err != nil {
+			return err
+		}
 	}
-}
-
-func formatDuration(duration time.Duration) time.Duration {
-	return duration.Round(time.Microsecond)
+	return nil
 }

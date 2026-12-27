@@ -1,82 +1,204 @@
 package lib
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
 func TestRunLoadTestFixedRequests(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		writer.Header().Set("Content-Type", "text/plain")
-		writer.WriteHeader(http.StatusOK)
-		_, _ = writer.Write([]byte("ok"))
+	var received atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		received.Add(1)
+		if req.URL.Query().Get("id") == "1" {
+			http.Error(w, "warmup", http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write([]byte("ok"))
 	}))
 	defer server.Close()
 
+	var observed []Sample
 	snapshot, elapsed, err := RunLoadTest(LoadPlan{
 		Connections: 4,
 		Measure:     MeasureBody,
+		Warmup:      1,
 		Requests:    20,
 		Target:      server.URL,
+		Options:     RequestOptions{TagParam: "id"},
+		OnSample:    func(s Sample) { observed = append(observed, s) },
 	})
 	if err != nil {
-		t.Fatalf("RunLoadTest returned error: %v", err)
+		t.Fatal(err)
 	}
-
-	if elapsed <= 0 {
-		t.Fatalf("expected positive elapsed time, got %s", elapsed)
+	if elapsed <= 0 || received.Load() != 21 || len(observed) != 20 {
+		t.Fatalf("elapsed %s, received %d, observed %d", elapsed, received.Load(), len(observed))
 	}
-
-	if snapshot.Requests != 20 {
-		t.Fatalf("expected 20 requests, got %d", snapshot.Requests)
+	if snapshot.Connections != 4 || snapshot.Requests != 20 || snapshot.Failures != 0 || snapshot.Statuses["200"] != 20 || snapshot.Bytes != 40 {
+		t.Fatalf("unexpected measured totals: %+v", snapshot)
 	}
-
-	if snapshot.Failures != 0 {
-		t.Fatalf("expected zero failures, got %d", snapshot.Failures)
-	}
-
-	if snapshot.Statuses["200"] != 20 {
-		t.Fatalf("expected 20 200 responses, got %d", snapshot.Statuses["200"])
+	live := SummarizeSnapshot(snapshot, elapsed)
+	replayed := SummarizeSamples(observed, MeasureBody, elapsed)
+	if live.Latency != replayed.Latency || live.Successes != 20 || live.Fresh+live.Reused != 20 {
+		t.Fatalf("merged statistics %+v differ from observed samples %+v", live, replayed)
 	}
 }
 
 func TestSummarizeAndCompare(t *testing.T) {
-	left := SummarizeSnapshot(LoadSnapshot{
-		Bytes:          100,
-		Failures:       0,
-		FastestUs:      1000,
-		Histogram:      [][2]int{{10, 1}, {20, 1}},
-		Requests:       2,
-		SlowestUs:      2000,
-		Statuses:       map[string]int{"200": 2},
-		Errors:         map[string]int{},
-		TotalLatencyUs: 3000,
-	}, 100*time.Millisecond)
+	good := Sample{Status: 200, Bytes: 1024, FirstByte: time.Millisecond, Total: 2 * time.Millisecond}
+	slow := Sample{Status: 200, Bytes: 1024, FirstByte: 10 * time.Millisecond, Total: 14 * time.Second, Reused: true}
+	bad := Sample{Status: 503, Bytes: 500, Total: time.Millisecond}
+	broken := Sample{Status: 200, Error: "body", Bytes: 25, Total: 90 * time.Second}
 
-	right := SummarizeSnapshot(LoadSnapshot{
-		Bytes:          200,
-		Failures:       1,
-		FastestUs:      500,
-		Histogram:      [][2]int{{10, 1}, {30, 1}},
-		Requests:       2,
-		SlowestUs:      3000,
-		Statuses:       map[string]int{"200": 1, "500": 1},
-		Errors:         map[string]int{"timeout": 1},
-		TotalLatencyUs: 3500,
-	}, 100*time.Millisecond)
+	samples := []Sample{good, slow, bad, broken}
+	left := SummarizeSamples(samples, MeasureBody, 20*time.Second)
+	if left.Requests != 4 || left.Successes != 2 || left.Failures != 2 || left.HTTPErrors != 1 || left.TransportErrors != 1 ||
+		left.Statuses["200"] != 3 || left.Statuses["503"] != 1 || left.Errors["body"] != 1 {
+		t.Fatalf("unexpected outcomes: %+v", left)
+	}
+	if left.Bytes != 2048 || left.RequestsPerSecond != .2 || left.SuccessesPerSecond != .1 ||
+		left.Latency.AverageMs != 7001 || left.Latency.P95Ms != 14000 || left.Fresh != 1 || left.Reused != 1 {
+		t.Fatalf("incorrect successful response statistics: %+v", left)
+	}
+	if first := SummarizeSamples(samples, MeasureHeaders, time.Second); first.Latency.AverageMs != 5.5 || first.Latency.P99Ms != 10 {
+		t.Fatalf("incorrect first byte summary: %+v", first)
+	}
 
+	right := SummarizeSamples([]Sample{bad, bad, bad, bad}, MeasureBody, 20*time.Second)
 	delta := CompareSummaries(left, right)
-	if delta.Throughput.Absolute != 0 {
-		t.Fatalf("expected equal throughput, got %+v", delta.Throughput)
+	if delta.Throughput.Absolute != -.1 || delta.Failures.Delta != 2 {
+		t.Fatalf("expected a drop in successful throughput: %+v", delta)
 	}
-
-	if delta.Failures.Delta != 1 {
-		t.Fatalf("expected failure delta of 1, got %+v", delta.Failures)
+	if text := FormatSummary(right); !strings.Contains(text, "unavailable") || strings.Contains(text, "p95") {
+		t.Fatalf("summary for failed requests reported a latency: %s", text)
 	}
+	for _, summary := range []LoadSummary{left, right} {
+		encoded, err := json.Marshal(summary)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var report struct {
+			Latency *LatencySummary `json:"latency"`
+		}
+		if err := json.Unmarshal(encoded, &report); err != nil {
+			t.Fatal(err)
+		}
+		if (report.Latency == nil) != (summary.Successes == 0) || (report.Latency != nil && *report.Latency != summary.Latency) {
+			t.Fatalf("incorrect JSON latency: %s", encoded)
+		}
+	}
+}
 
-	if left.Latency.P95Ms <= 0 || right.Latency.P95Ms <= 0 {
-		t.Fatalf("expected percentile latency to be populated")
+func TestLoadCancellationInterruptsRequestsAndPacing(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.(http.Flusher).Flush()
+		<-req.Context().Done()
+	}))
+	defer server.Close()
+
+	snapshot, _, err := RunLoadTestContext(ctx, LoadPlan{
+		Connections: 3,
+		Requests:    10,
+		Rate:        0.1,
+		Measure:     MeasureHeaders,
+		Target:      server.URL,
+		Options: RequestOptions{
+			Timeout: 2 * time.Second,
+			OnResponse: func(*http.Response) error {
+				cancel()
+				return nil
+			},
+		},
+	})
+	if !errors.Is(err, context.Canceled) || snapshot.Requests != 1 ||
+		snapshot.Statuses["200"] != 1 || snapshot.Errors["canceled"] != 1 || snapshot.Successes != 0 {
+		t.Fatalf("expected partial results for one interrupted body, got %+v, %v", snapshot, err)
+	}
+}
+
+func TestLoadRateSharedAcrossWorkers(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	snapshot, elapsed, err := RunLoadTest(LoadPlan{
+		Requests: 3, Connections: 100, Rate: 40, Target: server.URL, Measure: MeasureBody,
+	})
+	if err != nil || snapshot.Connections != 3 || snapshot.Successes != 3 || elapsed < 45*time.Millisecond {
+		t.Fatalf("expected three paced requests across three workers, got %+v in %s, %v", snapshot, elapsed, err)
+	}
+}
+
+func TestLoadDurationDrainsMeasuredRequestAfterPacedWarmup(t *testing.T) {
+	// The warmup and first measured request are separated by 100 ms, longer
+	// than the entire measurement window. The measured body also outlasts it.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Query().Get("id") == "1" {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.(http.Flusher).Flush()
+		select {
+		case <-req.Context().Done():
+			return
+		case <-time.After(60 * time.Millisecond):
+			_, _ = w.Write([]byte("done"))
+		}
+	}))
+	defer server.Close()
+
+	snapshot, _, err := RunLoadTest(LoadPlan{
+		Warmup: 1, Duration: 30 * time.Millisecond, Rate: 10,
+		Options: RequestOptions{TagParam: "id"}, Measure: MeasureBody, Target: server.URL,
+	})
+	if err != nil || snapshot.Successes != 1 || snapshot.Bytes != 4 || snapshot.Failures != 0 || snapshot.Reused != 1 {
+		t.Fatalf("expected one complete response on the warmed connection, got %+v, %v", snapshot, err)
+	}
+}
+
+func TestLoadRejectsUnboundedAndInvalidPlans(t *testing.T) {
+	for _, plan := range []LoadPlan{
+		{},
+		{Requests: -1}, {Duration: -1}, {Warmup: -1, Requests: 1},
+		{Connections: -1, Requests: 1}, {Connections: 4097, Requests: 1},
+		{Rate: math.NaN(), Requests: 1}, {Rate: math.Inf(1), Requests: 1},
+		{Rate: math.SmallestNonzeroFloat64, Requests: 1},
+	} {
+		plan.Measure = MeasureBody
+		plan.Target = "http://127.0.0.1"
+		if err := validateLoadPlan(plan); err == nil {
+			t.Fatalf("accepted invalid load plan: %+v", plan)
+		}
+	}
+}
+
+func TestAutomaticLoadConcurrency(t *testing.T) {
+	for requests, want := range map[int]int{1: 1, 10: 1, 11: 2, 20: 2} {
+		if got := (LoadPlan{Requests: requests}).workers(); got != want {
+			t.Fatalf("%d requests: got %d workers, want %d", requests, got, want)
+		}
+	}
+	if got := (LoadPlan{Rate: 1e-9, Duration: time.Nanosecond}).workers(); got != 1 {
+		t.Fatalf("expected one worker for the initial request at a low rate, got %d", got)
+	}
+}
+
+func BenchmarkSingleWorkerRecorder(b *testing.B) {
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		recorder := newStatsRecorder()
+		for j := 0; j < 10; j++ {
+			recorder.record(Sample{Status: 200, Total: time.Duration(j+1) * time.Millisecond, Bytes: 1024}, MeasureBody)
+		}
+		_ = recorder.snapshot()
 	}
 }

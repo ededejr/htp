@@ -2,22 +2,21 @@ package lib
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
-	"net"
-	"net/http"
-	"net/http/httptrace"
-	"net/url"
+	"os"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 )
 
+// MeasureMode selects the latency included in a successful request's statistics.
 type MeasureMode string
 
 const (
@@ -25,46 +24,69 @@ const (
 	MeasureHeaders MeasureMode = "headers"
 )
 
-const (
-	latencyBucketUs    = 100
-	latencyBucketCount = 100_001
-	overflowBucket     = latencyBucketCount - 1
-	statusCodeCount    = 600
-)
+const latencyBucketUs = 100
 
+// LoadPlan bounds concurrent requests by count, duration, or whichever comes first.
+// Zero connections selects automatic concurrency. Warmup requests share the same
+// client and rate limit but are excluded from observations and elapsed time.
 type LoadPlan struct {
 	Connections int
 	Duration    time.Duration
 	Measure     MeasureMode
 	Requests    int
 	Target      string
+	Options     RequestOptions
+	Warmup      int
+	Rate        float64 // Starts per second across workers. Zero disables pacing.
 	Verbose     bool
+	// OnSample runs serially after each measured attempt. Slow callbacks
+	// can reduce throughput.
+	OnSample func(Sample)
 }
 
+// LoadSnapshot stores counts for all attempts and a sparse histogram for
+// completed 2xx responses. Each histogram pair is a 100 µs bucket index and count.
 type LoadSnapshot struct {
-	Bytes          int64          `json:"bytes"`
-	Errors         map[string]int `json:"errors"`
-	Failures       int            `json:"failures"`
-	FastestUs      int64          `json:"fastestUs"`
-	Histogram      [][2]int       `json:"histogram"`
-	Requests       int            `json:"requests"`
-	SlowestUs      int64          `json:"slowestUs"`
-	Statuses       map[string]int `json:"statuses"`
-	TotalLatencyUs int64          `json:"totalLatencyUs"`
+	Bytes           int64          `json:"bytes"`
+	Errors          map[string]int `json:"errors"`
+	Connections     int            `json:"connections,omitempty"`
+	Failures        int            `json:"failures"`
+	HTTPErrors      int            `json:"httpErrors"`
+	TransportErrors int            `json:"transportErrors"`
+	Successes       int            `json:"successes"`
+	Fresh           int            `json:"fresh"`
+	Reused          int            `json:"reused"`
+	FastestUs       int64          `json:"fastestUs"`
+	Histogram       [][2]int       `json:"histogram"`
+	Requests        int            `json:"requests"`
+	SlowestUs       int64          `json:"slowestUs"`
+	Statuses        map[string]int `json:"statuses"`
+	TotalLatencyUs  int64          `json:"totalLatencyUs"`
 }
 
+// LoadSummary distinguishes attempts from successful responses. Latency and
+// byte counts describe only completed 2xx responses.
 type LoadSummary struct {
-	Bytes             int64          `json:"bytes"`
-	BytesPerSecond    float64        `json:"bytesPerSecond"`
-	DurationMs        float64        `json:"durationMs"`
-	Errors            map[string]int `json:"errors"`
-	Failures          int            `json:"failures"`
-	Latency           LatencySummary `json:"latency"`
-	Requests          int            `json:"requests"`
-	RequestsPerSecond float64        `json:"requestsPerSecond"`
-	Statuses          map[string]int `json:"statuses"`
+	Bytes              int64          `json:"bytes"`
+	BytesPerSecond     float64        `json:"bytesPerSecond"`
+	DurationMs         float64        `json:"durationMs"`
+	Errors             map[string]int `json:"errors"`
+	Connections        int            `json:"connections,omitempty"`
+	Failures           int            `json:"failures"`
+	HTTPErrors         int            `json:"httpErrors"`
+	TransportErrors    int            `json:"transportErrors"`
+	Successes          int            `json:"successes"`
+	Fresh              int            `json:"fresh"`
+	Reused             int            `json:"reused"`
+	Latency            LatencySummary `json:"latency"`
+	Requests           int            `json:"requests"`
+	SuccessesPerSecond float64        `json:"successesPerSecond"`
+	RequestsPerSecond  float64        `json:"requestsPerSecond"`
+	Statuses           map[string]int `json:"statuses"`
 }
 
+// LatencySummary gives latency in milliseconds, or null in JSON when no
+// successful response was observed.
 type LatencySummary struct {
 	AverageMs float64 `json:"averageMs"`
 	FastestMs float64 `json:"fastestMs"`
@@ -76,6 +98,17 @@ type LatencySummary struct {
 	SlowestMs float64 `json:"slowestMs"`
 }
 
+// MarshalJSON preserves the distinction between unavailable and fast. The
+// recorder rounds each observed timing up to at least one microsecond.
+func (s LatencySummary) MarshalJSON() ([]byte, error) {
+	if s.FastestMs == 0 {
+		return []byte("null"), nil
+	}
+	type timings LatencySummary
+	return json.Marshal(timings(s))
+}
+
+// SummaryDelta compares the right run to the left, omitting percent for a zero baseline.
 type SummaryDelta struct {
 	Absolute float64  `json:"absolute"`
 	Left     float64  `json:"left"`
@@ -83,12 +116,14 @@ type SummaryDelta struct {
 	Right    float64  `json:"right"`
 }
 
+// FailureDelta compares absolute failure counts.
 type FailureDelta struct {
 	Delta int `json:"delta"`
 	Left  int `json:"left"`
 	Right int `json:"right"`
 }
 
+// CompareSummary compares successful throughput and latency and total failures.
 type CompareSummary struct {
 	AverageLatency SummaryDelta `json:"averageLatency"`
 	Failures       FailureDelta `json:"failures"`
@@ -97,111 +132,189 @@ type CompareSummary struct {
 	Throughput     SummaryDelta `json:"throughput"`
 }
 
-type statsRecorder struct {
-	byteCount      int64
-	errors         map[string]int
-	failureCount   int
-	fastestUs      int64
-	firstStatus    int
-	histogram      []uint32
-	highestBucket  int
-	lastStatus     int
-	requestCount   int
-	slowestUs      int64
-	statuses       []int
-	totalLatencyUs int64
-}
-
+// DefaultConnections gives the automatic concurrency ceiling for a load test.
 func DefaultConnections() int {
 	connections := runtime.GOMAXPROCS(0) * 16
-	if connections < 128 {
-		return 128
-	}
-
 	if connections > 256 {
 		return 256
 	}
-
 	return connections
 }
 
+func (plan LoadPlan) workers() int {
+	workers := plan.Connections
+	if workers == 0 {
+		workers = DefaultConnections()
+		// Aim for ten requests per worker so a small probe can reuse connections.
+		if plan.Requests > 0 && 1+(plan.Requests-1)/10 < workers {
+			workers = 1 + (plan.Requests-1)/10
+		}
+	}
+	if plan.Requests > 0 && workers > plan.Requests {
+		workers = plan.Requests
+	}
+	if plan.Rate > 0 && plan.Duration > 0 {
+		starts := math.Max(1, math.Ceil(plan.Rate*plan.Duration.Seconds()))
+		if starts < float64(workers) {
+			workers = int(starts)
+		}
+	}
+	return workers
+}
+
+// RunLoadTest runs a load test with no external cancellation.
 func RunLoadTest(plan LoadPlan) (LoadSnapshot, time.Duration, error) {
+	return RunLoadTestContext(context.Background(), plan)
+}
+
+// RunLoadTestContext stops issuing requests at the duration limit and drains
+// in-flight requests under their individual timeouts. Canceling ctx interrupts
+// active requests and returns partial measured results with ctx.Err().
+func RunLoadTestContext(ctx context.Context, plan LoadPlan) (LoadSnapshot, time.Duration, error) {
 	if err := validateLoadPlan(plan); err != nil {
 		return LoadSnapshot{}, 0, err
 	}
-
-	startedAt := time.Now()
-	deadline := startedAt.Add(plan.Duration)
-	hasDeadline := plan.Duration > 0
-	transport := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
-		DialContext:           (&net.Dialer{KeepAlive: 30 * time.Second, Timeout: 30 * time.Second}).DialContext,
-		DisableCompression:    true,
-		ForceAttemptHTTP2:     true,
-		IdleConnTimeout:       90 * time.Second,
-		MaxConnsPerHost:       plan.Connections * 2,
-		MaxIdleConns:          plan.Connections * 4,
-		MaxIdleConnsPerHost:   plan.Connections * 2,
-		ResponseHeaderTimeout: 30 * time.Second,
-		TLSHandshakeTimeout:   10 * time.Second,
+	plan.Connections = plan.workers()
+	client, err := NewClient(plan.Target, plan.Options, plan.Connections)
+	if err != nil {
+		return LoadSnapshot{}, 0, err
 	}
-	defer transport.CloseIdleConnections()
+	defer client.Close()
 
-	client := &http.Client{
-		Transport: transport,
+	var ticks <-chan time.Time
+	if plan.Rate > 0 {
+		ticker := time.NewTicker(time.Duration(math.Ceil(float64(time.Second) / plan.Rate)))
+		defer ticker.Stop()
+		ticks = ticker.C
+	}
+	if plan.Warmup > 0 {
+		plan.runPhase(ctx, client, ticks, true)
+		// Keep the gap after the last warmup out of the measured window.
+		if ticks != nil {
+			select {
+			case <-ctx.Done():
+			case <-ticks:
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return LoadSnapshot{}, 0, err
+		}
+	}
+	snapshot, elapsed := plan.runPhase(ctx, client, ticks, false)
+	return snapshot, elapsed, ctx.Err()
+}
+
+func (plan LoadPlan) runPhase(ctx context.Context, client *Client, ticks <-chan time.Time, warmup bool) (LoadSnapshot, time.Duration) {
+	count, duration, offset := plan.Requests, plan.Duration, plan.Warmup
+	workers := plan.Connections
+	if warmup {
+		count, duration, offset = plan.Warmup, 0, 0
+		if workers > count {
+			workers = count
+		}
 	}
 
-	executeRequest := createLoadExecutor(client, plan)
 	var issued atomic.Uint64
-	snapshots := make(chan LoadSnapshot, plan.Connections)
+	var output sync.Mutex
 	var wg sync.WaitGroup
+	recorders := make([]*statsRecorder, workers)
+	start := time.Now()
+	schedule := ctx
+	if ticks != nil && duration > 0 {
+		var stop context.CancelFunc
+		schedule, stop = context.WithDeadline(ctx, start.Add(duration))
+		defer stop()
+	}
 
-	for workerID := 0; workerID < plan.Connections; workerID++ {
+	for i := 0; i < workers; i++ {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
-
-			recorder := newStatsRecorder()
-			for {
-				if hasDeadline && time.Now().After(deadline) {
-					break
-				}
-
-				sequence := issued.Add(1)
-				if plan.Requests > 0 && int(sequence) > plan.Requests {
-					break
-				}
-
-				executeRequest(recorder, id, sequence)
+			if !warmup {
+				recorders[id] = newStatsRecorder()
 			}
+			for {
+				n := int(issued.Add(1))
+				if count > 0 && n > count {
+					return
+				}
+				if ticks != nil && n > 1 {
+					select {
+					case <-schedule.Done():
+						return
+					case <-ticks:
+					}
+				}
+				if ctx.Err() != nil || (duration > 0 && time.Since(start) >= duration) {
+					return
+				}
 
-			snapshots <- recorder.snapshot()
-		}(workerID)
+				sample := client.Do(ctx, offset+n, nil)
+				if warmup {
+					continue
+				}
+				recorders[id].record(sample, plan.Measure)
+				if plan.OnSample != nil || plan.Verbose {
+					output.Lock()
+					if plan.OnSample != nil {
+						plan.OnSample(sample)
+					} else {
+						fmt.Fprintf(os.Stderr, "[w%d] %d %s %s\n", id+1, sample.Status, sample.Total, sample.Error)
+					}
+					output.Unlock()
+				}
+			}
+		}(i)
 	}
-
 	wg.Wait()
-	close(snapshots)
-
-	collected := make([]LoadSnapshot, 0, plan.Connections)
-	for snapshot := range snapshots {
-		collected = append(collected, snapshot)
+	elapsed := time.Since(start)
+	if warmup {
+		return LoadSnapshot{}, elapsed
 	}
-
-	return MergeSnapshots(collected), time.Since(startedAt), nil
+	snapshots := make([]LoadSnapshot, workers)
+	for i, recorder := range recorders {
+		snapshots[i] = recorder.snapshot()
+		snapshots[i].Connections = 1
+	}
+	if workers == 1 {
+		return snapshots[0], elapsed
+	}
+	return MergeSnapshots(snapshots), elapsed
 }
 
+func validateLoadPlan(plan LoadPlan) error {
+	switch {
+	case plan.Connections < 0 || plan.Connections > 4096:
+		return errors.New("connections must be between 0 (auto) and 4096")
+	case plan.Requests < 0 || plan.Duration < 0 || plan.Warmup < 0:
+		return errors.New("requests, duration and warmup must be non-negative")
+	case plan.Requests == 0 && plan.Duration == 0:
+		return errors.New("provide a positive request count or duration")
+	case plan.Rate < 0 || math.IsNaN(plan.Rate) || plan.Rate > float64(time.Second) ||
+		(plan.Rate > 0 && float64(time.Second)/plan.Rate >= float64(math.MaxInt64)):
+		return errors.New("rate must be zero or a positive, representable number of requests per second")
+	}
+	_, err := ParseMeasureMode(string(plan.Measure))
+	return err
+}
+
+// MergeSnapshots combines disjoint workers before calculating percentiles.
 func MergeSnapshots(snapshots []LoadSnapshot) LoadSnapshot {
 	merged := LoadSnapshot{
-		Errors:    map[string]int{},
-		FastestUs: 0,
-		Histogram: [][2]int{},
-		Statuses:  map[string]int{},
+		Errors:   map[string]int{},
+		Statuses: map[string]int{},
 	}
 	histogram := map[int]int{}
 
 	for _, snapshot := range snapshots {
 		merged.Bytes += snapshot.Bytes
+		merged.Connections += snapshot.Connections
 		merged.Failures += snapshot.Failures
+		merged.Successes += snapshot.Successes
+		merged.HTTPErrors += snapshot.HTTPErrors
+		merged.TransportErrors += snapshot.TransportErrors
+		merged.Fresh += snapshot.Fresh
+		merged.Reused += snapshot.Reused
 		merged.Requests += snapshot.Requests
 		merged.TotalLatencyUs += snapshot.TotalLatencyUs
 
@@ -226,34 +339,42 @@ func MergeSnapshots(snapshots []LoadSnapshot) LoadSnapshot {
 		}
 	}
 
-	if len(histogram) > 0 {
-		keys := make([]int, 0, len(histogram))
-		for key := range histogram {
-			keys = append(keys, key)
-		}
-		sort.Ints(keys)
-		merged.Histogram = make([][2]int, 0, len(keys))
-		for _, key := range keys {
-			merged.Histogram = append(merged.Histogram, [2]int{key, histogram[key]})
-		}
-	}
-
+	merged.Histogram = sortedHistogram(histogram)
 	return merged
 }
 
+// SummarizeSamples computes the same statistics for a batch of measured
+// attempts as for a live run. The caller provides the measured wall time.
+func SummarizeSamples(samples []Sample, measure MeasureMode, elapsed time.Duration) LoadSummary {
+	recorder := newStatsRecorder()
+	for _, sample := range samples {
+		recorder.record(sample, measure)
+	}
+	return SummarizeSnapshot(recorder.snapshot(), elapsed)
+}
+
+// SummarizeSnapshot calculates rates using elapsed wall time and percentiles
+// using only the successful responses in the histogram.
 func SummarizeSnapshot(snapshot LoadSnapshot, elapsed time.Duration) LoadSummary {
 	elapsedSeconds := elapsed.Seconds()
 	averageUs := 0.0
-	if snapshot.Requests > 0 {
-		averageUs = float64(snapshot.TotalLatencyUs) / float64(snapshot.Requests)
+	if snapshot.Successes > 0 {
+		averageUs = float64(snapshot.TotalLatencyUs) / float64(snapshot.Successes)
 	}
 
 	return LoadSummary{
-		Bytes:          snapshot.Bytes,
-		BytesPerSecond: safeRate(float64(snapshot.Bytes), elapsedSeconds),
-		DurationMs:     float64(elapsed) / float64(time.Millisecond),
-		Errors:         snapshot.Errors,
-		Failures:       snapshot.Failures,
+		Bytes:              snapshot.Bytes,
+		BytesPerSecond:     safeRate(float64(snapshot.Bytes), elapsedSeconds),
+		DurationMs:         float64(elapsed) / float64(time.Millisecond),
+		Errors:             snapshot.Errors,
+		Connections:        snapshot.Connections,
+		Failures:           snapshot.Failures,
+		HTTPErrors:         snapshot.HTTPErrors,
+		TransportErrors:    snapshot.TransportErrors,
+		Successes:          snapshot.Successes,
+		Fresh:              snapshot.Fresh,
+		Reused:             snapshot.Reused,
+		SuccessesPerSecond: safeRate(float64(snapshot.Successes), elapsedSeconds),
 		Latency: LatencySummary{
 			AverageMs: averageUs / 1000,
 			FastestMs: float64(snapshot.FastestUs) / 1000,
@@ -270,60 +391,83 @@ func SummarizeSnapshot(snapshot LoadSnapshot, elapsed time.Duration) LoadSummary
 	}
 }
 
+// CompareSummaries calculates changes with the left run as baseline.
 func CompareSummaries(left, right LoadSummary) CompareSummary {
-	return CompareSummary{
-		AverageLatency: delta(left.Latency.AverageMs, right.Latency.AverageMs),
+	result := CompareSummary{
 		Failures: FailureDelta{
 			Delta: right.Failures - left.Failures,
 			Left:  left.Failures,
 			Right: right.Failures,
 		},
-		P95Latency: delta(left.Latency.P95Ms, right.Latency.P95Ms),
-		P99Latency: delta(left.Latency.P99Ms, right.Latency.P99Ms),
-		Throughput: delta(left.RequestsPerSecond, right.RequestsPerSecond),
+		Throughput: delta(left.SuccessesPerSecond, right.SuccessesPerSecond),
 	}
+	if left.Successes > 0 && right.Successes > 0 {
+		result.AverageLatency = delta(left.Latency.AverageMs, right.Latency.AverageMs)
+		result.P95Latency = delta(left.Latency.P95Ms, right.Latency.P95Ms)
+		result.P99Latency = delta(left.Latency.P99Ms, right.Latency.P99Ms)
+	}
+	return result
 }
 
+// FormatSummary reports latency only when at least one 2xx response completed.
 func FormatSummary(summary LoadSummary) string {
-	return strings.Join([]string{
-		"Summary:",
-		fmt.Sprintf("  requests: %d", summary.Requests),
-		fmt.Sprintf("  failed: %d", summary.Failures),
+	lines := []string{"Summary:"}
+	if summary.Connections > 0 {
+		lines = append(lines, fmt.Sprintf("  concurrency: %d", summary.Connections))
+	}
+	lines = append(lines,
+		fmt.Sprintf("  requests: %d (%.1f attempts/s)", summary.Requests, summary.RequestsPerSecond),
+		fmt.Sprintf("  successful: %d (%d fresh, %d reused)", summary.Successes, summary.Fresh, summary.Reused),
+		fmt.Sprintf("  failed: %d (%d HTTP, %d transport)", summary.Failures, summary.HTTPErrors, summary.TransportErrors),
 		fmt.Sprintf("  duration: %s", formatMs(summary.DurationMs)),
-		fmt.Sprintf("  throughput: %.1f req/s", summary.RequestsPerSecond),
+		fmt.Sprintf("  throughput: %.1f successful req/s", summary.SuccessesPerSecond),
 		fmt.Sprintf("  bandwidth: %s/s", formatBytes(float64(summary.BytesPerSecond))),
-		"  latency:",
-		fmt.Sprintf("    average: %s", formatMs(summary.Latency.AverageMs)),
-		fmt.Sprintf("    fastest: %s", formatMs(summary.Latency.FastestMs)),
-		fmt.Sprintf("    slowest: %s", formatMs(summary.Latency.SlowestMs)),
-		fmt.Sprintf("    p50: %s", formatMs(summary.Latency.P50Ms)),
-		fmt.Sprintf("    p90: %s", formatMs(summary.Latency.P90Ms)),
-		fmt.Sprintf("    p95: %s", formatMs(summary.Latency.P95Ms)),
-		fmt.Sprintf("    p99: %s", formatMs(summary.Latency.P99Ms)),
-		fmt.Sprintf("    p999: %s", formatMs(summary.Latency.P999Ms)),
-		"  status codes:",
-		formatCountMap(summary.Statuses),
-		"  errors:",
-		formatCountMap(summary.Errors),
-	}, "\n")
+	)
+	if summary.Successes == 0 {
+		lines = append(lines, "  latency: unavailable (no completed 2xx responses)")
+	} else {
+		lines = append(lines,
+			"  latency:",
+			fmt.Sprintf("    average: %s", formatMs(summary.Latency.AverageMs)),
+			fmt.Sprintf("    fastest: %s", formatMs(summary.Latency.FastestMs)),
+			fmt.Sprintf("    slowest: %s", formatMs(summary.Latency.SlowestMs)),
+			fmt.Sprintf("    p50: %s", formatMs(summary.Latency.P50Ms)),
+			fmt.Sprintf("    p90: %s", formatMs(summary.Latency.P90Ms)),
+			fmt.Sprintf("    p95: %s", formatMs(summary.Latency.P95Ms)),
+			fmt.Sprintf("    p99: %s", formatMs(summary.Latency.P99Ms)),
+			fmt.Sprintf("    p999: %s", formatMs(summary.Latency.P999Ms)),
+		)
+	}
+	lines = append(lines, "  status codes:", formatCountMap(summary.Statuses), "  transport errors:", formatCountMap(summary.Errors))
+	return strings.Join(lines, "\n")
 }
 
+// FormatCompare reports changes in successful throughput, latency and failures.
 func FormatCompare(leftLabel string, left LoadSummary, rightLabel string, right LoadSummary, deltaSummary CompareSummary) string {
-	return strings.Join([]string{
+	lines := []string{
 		"Compare:",
 		fmt.Sprintf("  left: %s", leftLabel),
 		indent(FormatSummary(left), 4),
 		fmt.Sprintf("  right: %s", rightLabel),
 		indent(FormatSummary(right), 4),
 		"  delta (right vs left):",
-		fmt.Sprintf("    throughput: %s", formatDelta(deltaSummary.Throughput, "req/s")),
-		fmt.Sprintf("    average latency: %s", formatDelta(deltaSummary.AverageLatency, "ms")),
-		fmt.Sprintf("    p95 latency: %s", formatDelta(deltaSummary.P95Latency, "ms")),
-		fmt.Sprintf("    p99 latency: %s", formatDelta(deltaSummary.P99Latency, "ms")),
-		fmt.Sprintf("    failures: %d -> %d (%+d)", deltaSummary.Failures.Left, deltaSummary.Failures.Right, deltaSummary.Failures.Delta),
-	}, "\n")
+		fmt.Sprintf("    throughput: %s", formatDelta(deltaSummary.Throughput, "successful req/s")),
+	}
+	if left.Successes == 0 || right.Successes == 0 {
+		lines = append(lines, "    latency: unavailable")
+	} else {
+		lines = append(lines,
+			fmt.Sprintf("    average latency: %s", formatDelta(deltaSummary.AverageLatency, "ms")),
+			fmt.Sprintf("    p95 latency: %s", formatDelta(deltaSummary.P95Latency, "ms")),
+			fmt.Sprintf("    p99 latency: %s", formatDelta(deltaSummary.P99Latency, "ms")),
+		)
+	}
+	failures := deltaSummary.Failures
+	lines = append(lines, fmt.Sprintf("    failures: %d -> %d (%+d)", failures.Left, failures.Right, failures.Delta))
+	return strings.Join(lines, "\n")
 }
 
+// ParseMeasureMode validates a latency selection.
 func ParseMeasureMode(value string) (MeasureMode, error) {
 	switch MeasureMode(value) {
 	case MeasureBody:
@@ -335,182 +479,83 @@ func ParseMeasureMode(value string) (MeasureMode, error) {
 	}
 }
 
-func createLoadExecutor(client *http.Client, plan LoadPlan) func(recorder *statsRecorder, workerID int, sequence uint64) {
-	if plan.Measure == MeasureHeaders {
-		return createHeaderExecutor(client, plan)
-	}
-
-	return createBodyExecutor(client, plan)
-}
-
-func createBodyExecutor(client *http.Client, plan LoadPlan) func(recorder *statsRecorder, workerID int, sequence uint64) {
-	target := plan.Target
-
-	return func(recorder *statsRecorder, workerID int, sequence uint64) {
-		startedAt := time.Now()
-		request, err := http.NewRequestWithContext(context.Background(), http.MethodGet, target, nil)
-		if err != nil {
-			recorder.recordFailure(err, time.Since(startedAt))
-			return
-		}
-
-		response, err := client.Do(request)
-		if err != nil {
-			recorder.recordFailure(err, time.Since(startedAt))
-			return
-		}
-		defer response.Body.Close()
-
-		bytes, err := io.Copy(io.Discard, response.Body)
-		if err != nil {
-			recorder.recordFailure(err, time.Since(startedAt))
-			return
-		}
-
-		latency := time.Since(startedAt)
-		recorder.recordResponse(response.StatusCode, latency, bytes)
-		if plan.Verbose {
-			fmt.Printf("[w%d] %s %s\n", workerID+1, response.Status, latency.Round(time.Microsecond))
-		}
-	}
-}
-
-func createHeaderExecutor(client *http.Client, plan LoadPlan) func(recorder *statsRecorder, workerID int, sequence uint64) {
-	target := plan.Target
-
-	return func(recorder *statsRecorder, workerID int, sequence uint64) {
-		startedAt := time.Now()
-		firstByte := time.Duration(0)
-
-		trace := &httptrace.ClientTrace{
-			GotFirstResponseByte: func() {
-				firstByte = time.Since(startedAt)
-			},
-		}
-
-		request, err := http.NewRequestWithContext(context.Background(), http.MethodGet, target, nil)
-		if err != nil {
-			recorder.recordFailure(err, time.Since(startedAt))
-			return
-		}
-		request = request.WithContext(httptrace.WithClientTrace(request.Context(), trace))
-
-		response, err := client.Do(request)
-		if err != nil {
-			recorder.recordFailure(err, time.Since(startedAt))
-			return
-		}
-		defer response.Body.Close()
-
-		bytes, err := io.Copy(io.Discard, response.Body)
-		if err != nil {
-			recorder.recordFailure(err, time.Since(startedAt))
-			return
-		}
-
-		latency := firstByte
-		if latency <= 0 {
-			latency = time.Since(startedAt)
-		}
-
-		recorder.recordResponse(response.StatusCode, latency, bytes)
-		if plan.Verbose {
-			fmt.Printf("[w%d] %s %s\n", workerID+1, response.Status, latency.Round(time.Microsecond))
-		}
-	}
+// Each worker owns a recorder. Sparse bins cost space only for observed
+// latencies, with no fixed upper bound on the time they can represent.
+type statsRecorder struct {
+	totals    LoadSnapshot
+	statuses  map[int]int
+	histogram map[int]int
 }
 
 func newStatsRecorder() *statsRecorder {
 	return &statsRecorder{
-		errors:      map[string]int{},
-		fastestUs:   0,
-		firstStatus: statusCodeCount,
-		histogram:   make([]uint32, latencyBucketCount),
-		lastStatus:  0,
-		statuses:    make([]int, statusCodeCount),
+		totals:    LoadSnapshot{Errors: make(map[string]int)},
+		statuses:  make(map[int]int),
+		histogram: make(map[int]int),
 	}
 }
 
-func (s *statsRecorder) recordFailure(err error, latency time.Duration) {
-	s.recordLatency(latency)
-	s.failureCount++
-	s.errors[errorKey(err)]++
+func (r *statsRecorder) record(sample Sample, measure MeasureMode) {
+	s := &r.totals
+	s.Requests++
+	if sample.Status != 0 {
+		r.statuses[sample.Status]++
+	}
+	if !sample.OK() {
+		s.Failures++
+		// A body read can fail after a status was received. Count the
+		// status for diagnosis, but give the attempt a single outcome.
+		if sample.Error != "" {
+			s.TransportErrors++
+			s.Errors[sample.Error]++
+		} else {
+			s.HTTPErrors++
+		}
+		return
+	}
+
+	s.Successes++
+	if sample.Reused {
+		s.Reused++
+	} else {
+		s.Fresh++
+	}
+	s.Bytes += sample.Bytes
+	latency := sample.Total
+	if measure == MeasureHeaders {
+		latency = sample.FirstByte
+	}
+	us := latency.Microseconds()
+	if us < 1 {
+		us = 1
+	}
+	s.TotalLatencyUs += us
+	if us < s.FastestUs || s.Successes == 1 {
+		s.FastestUs = us
+	}
+	if us > s.SlowestUs {
+		s.SlowestUs = us
+	}
+	r.histogram[int(us/latencyBucketUs)]++
 }
 
-func (s *statsRecorder) recordLatency(latency time.Duration) {
-	latencyUs := latency.Microseconds()
-	if latencyUs < 1 {
-		latencyUs = 1
+func (r *statsRecorder) snapshot() LoadSnapshot {
+	s := r.totals
+	s.Statuses = make(map[string]int, len(r.statuses))
+	for status, count := range r.statuses {
+		s.Statuses[strconv.Itoa(status)] = count
 	}
-
-	bucket := int(latencyUs / latencyBucketUs)
-	if bucket > overflowBucket {
-		bucket = overflowBucket
-	}
-
-	s.requestCount++
-	s.totalLatencyUs += latencyUs
-	if s.fastestUs == 0 || latencyUs < s.fastestUs {
-		s.fastestUs = latencyUs
-	}
-	if latencyUs > s.slowestUs {
-		s.slowestUs = latencyUs
-	}
-	s.histogram[bucket]++
-	if bucket > s.highestBucket {
-		s.highestBucket = bucket
-	}
+	s.Histogram = sortedHistogram(r.histogram)
+	return s
 }
 
-func (s *statsRecorder) recordResponse(status int, latency time.Duration, bytes int64) {
-	s.recordLatency(latency)
-	s.byteCount += bytes
-
-	if status >= 0 && status < statusCodeCount {
-		s.statuses[status]++
-		if status < s.firstStatus {
-			s.firstStatus = status
-		}
-		if status > s.lastStatus {
-			s.lastStatus = status
-		}
+func sortedHistogram(bins map[int]int) [][2]int {
+	pairs := make([][2]int, 0, len(bins))
+	for index, count := range bins {
+		pairs = append(pairs, [2]int{index, count})
 	}
-}
-
-func (s *statsRecorder) snapshot() LoadSnapshot {
-	histogram := make([][2]int, 0)
-	for bucket := 0; bucket <= s.highestBucket; bucket++ {
-		count := s.histogram[bucket]
-		if count > 0 {
-			histogram = append(histogram, [2]int{bucket, int(count)})
-		}
-	}
-
-	statuses := map[string]int{}
-	if s.firstStatus < statusCodeCount {
-		for status := s.firstStatus; status <= s.lastStatus; status++ {
-			if s.statuses[status] > 0 {
-				statuses[fmt.Sprintf("%d", status)] = s.statuses[status]
-			}
-		}
-	}
-
-	errors := make(map[string]int, len(s.errors))
-	for key, count := range s.errors {
-		errors[key] = count
-	}
-
-	return LoadSnapshot{
-		Bytes:          s.byteCount,
-		Errors:         errors,
-		Failures:       s.failureCount,
-		FastestUs:      s.fastestUs,
-		Histogram:      histogram,
-		Requests:       s.requestCount,
-		SlowestUs:      s.slowestUs,
-		Statuses:       statuses,
-		TotalLatencyUs: s.totalLatencyUs,
-	}
+	sort.Slice(pairs, func(i, j int) bool { return pairs[i][0] < pairs[j][0] })
+	return pairs
 }
 
 func delta(left, right float64) SummaryDelta {
@@ -526,19 +571,6 @@ func delta(left, right float64) SummaryDelta {
 		Percent:  percent,
 		Right:    right,
 	}
-}
-
-func errorKey(err error) string {
-	if err == nil {
-		return "Error"
-	}
-
-	var urlErr *url.Error
-	if errors.As(err, &urlErr) && urlErr.Err != nil {
-		return errorKey(urlErr.Err)
-	}
-
-	return fmt.Sprintf("%T", err)
 }
 
 func formatBytes(value float64) string {
@@ -604,11 +636,11 @@ func indent(text string, spaces int) string {
 }
 
 func percentile(snapshot LoadSnapshot, quantile float64) float64 {
-	if snapshot.Requests == 0 {
+	if snapshot.Successes == 0 {
 		return 0
 	}
 
-	target := int(math.Ceil(float64(snapshot.Requests) * quantile))
+	target := int(math.Ceil(float64(snapshot.Successes) * quantile))
 	if target < 1 {
 		target = 1
 	}
@@ -616,10 +648,10 @@ func percentile(snapshot LoadSnapshot, quantile float64) float64 {
 	for _, bucket := range snapshot.Histogram {
 		seen += bucket[1]
 		if seen >= target {
-			if bucket[0] >= overflowBucket {
-				return float64(overflowBucket * latencyBucketUs)
-			}
-			return float64(bucket[0]*latencyBucketUs + latencyBucketUs/2)
+			// Keep the midpoint estimate within observed bounds, especially
+			// for single samples and sub-millisecond responses.
+			midpoint := float64(bucket[0]*latencyBucketUs + latencyBucketUs/2)
+			return math.Max(float64(snapshot.FastestUs), math.Min(midpoint, float64(snapshot.SlowestUs)))
 		}
 	}
 
@@ -631,33 +663,4 @@ func safeRate(value, seconds float64) float64 {
 		return 0
 	}
 	return value / seconds
-}
-
-func validateLoadPlan(plan LoadPlan) error {
-	if plan.Target == "" {
-		return errors.New("missing target URL")
-	}
-
-	parsed, err := url.Parse(plan.Target)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
-		return fmt.Errorf("invalid target URL %q", plan.Target)
-	}
-
-	if plan.Connections < 1 {
-		return errors.New("connections must be at least 1")
-	}
-
-	if plan.Requests < 0 {
-		return errors.New("requests cannot be negative")
-	}
-
-	if plan.Duration < 0 {
-		return errors.New("duration cannot be negative")
-	}
-
-	if plan.Measure != MeasureBody && plan.Measure != MeasureHeaders {
-		return fmt.Errorf("invalid measure %q", plan.Measure)
-	}
-
-	return nil
 }
