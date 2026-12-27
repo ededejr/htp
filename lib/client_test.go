@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -183,6 +184,62 @@ func TestClientRejectsHTTP2FallbackBeforeSendingBody(t *testing.T) {
 	}
 }
 
+func TestClientStrictHTTP2ThroughHTTPSProxy(t *testing.T) {
+	for _, h2 := range []bool{true, false} {
+		t.Run(fmt.Sprintf("origin-h2=%t", h2), func(t *testing.T) {
+			origin := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if !h2 || r.ProtoMajor != 2 || r.Method != "POST" {
+					t.Errorf("unexpected origin request: %s %s", r.Method, r.Proto)
+				}
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			origin.EnableHTTP2 = h2
+			origin.StartTLS()
+			defer origin.Close()
+
+			proxy := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != "CONNECT" || r.Host != origin.Listener.Addr().String() {
+					t.Errorf("unexpected proxy request: %s %s", r.Method, r.Host)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				upstream, err := net.DialTimeout("tcp", r.Host, time.Second)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer upstream.Close()
+				conn, rw, err := w.(http.Hijacker).Hijack()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer conn.Close()
+				io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n")
+				go func() {
+					io.Copy(upstream, rw)
+					upstream.Close()
+				}()
+				io.Copy(conn, upstream)
+			}))
+			defer proxy.Close()
+
+			c := testClient(t, origin.URL, RequestOptions{Protocol: "h2", Body: "test", Timeout: 2 * time.Second})
+			defer c.Close()
+			c.transport.TLSClientConfig.RootCAs = proxy.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
+			u, _ := url.Parse(proxy.URL)
+			c.transport.Proxy = http.ProxyURL(u)
+			s := c.Do(context.Background(), 1, nil)
+			if h2 && (!s.OK() || !s.ViaProxy || s.Protocol != "HTTP/2.0") {
+				t.Fatalf("expected HTTP/2 inside an HTTPS tunnel: %+v", s)
+			}
+			if !h2 && (s.Error != "protocol" || s.Status != 0) {
+				t.Fatalf("expected rejection before sending the POST: %+v", s)
+			}
+		})
+	}
+}
+
 func TestClientConcurrentFreshHTTP2(t *testing.T) {
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
@@ -233,14 +290,45 @@ func TestClientCancellationAndSanitization(t *testing.T) {
 }
 
 func TestClientHidesMalformedRedirectCredentials(t *testing.T) {
+	for _, location := range []string{
+		"https://user:secret@invalid/%zz?token=secret",
+		"//user:secret@invalid/%zz",
+		"/secret/%zz",
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Location", location)
+			w.WriteHeader(http.StatusTemporaryRedirect)
+		}))
+		s := testClient(t, server.URL, RequestOptions{}).Do(context.Background(), 1, nil)
+		server.Close()
+		if s.Error != "redirect" || strings.Contains(s.ErrorDetail, "secret") {
+			t.Errorf("expected a sanitized redirect error: %+v", s)
+		}
+	}
+}
+
+func TestClientClosesUpgradedConnection(t *testing.T) {
+	closed := make(chan error, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Location", "https://user:secret@invalid/%zz?token=secret")
-		w.WriteHeader(http.StatusTemporaryRedirect)
+		conn, rw, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			closed <- err
+			return
+		}
+		defer conn.Close()
+		conn.SetDeadline(time.Now().Add(time.Second))
+		fmt.Fprint(conn, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+		_, err = rw.ReadByte()
+		closed <- err
 	}))
 	defer server.Close()
-	s := testClient(t, server.URL, RequestOptions{}).Do(context.Background(), 1, nil)
-	if s.Error == "" || strings.Contains(s.ErrorDetail, "secret") {
-		t.Fatalf("expected a sanitized redirect error: %+v", s)
+	client := testClient(t, server.URL, RequestOptions{Timeout: 250 * time.Millisecond})
+	s := client.Do(context.Background(), 1, nil)
+	if s.Status != 101 || s.Error != "" || s.Bytes != 0 || s.OK() {
+		t.Fatalf("expected a completed HTTP 101, got %+v", s)
+	}
+	if err := <-closed; err != io.EOF {
+		t.Fatalf("expected immediate close after HTTP 101, got %v", err)
 	}
 }
 
