@@ -86,6 +86,20 @@ duration. Use `--data` for an unambiguous body. HTTP clients follow up to
 nine redirects. A redirect or protocol-level retry can generate extra network
 requests within a single measured attempt.
 
+htp checks the initial proxy during setup and refuses redirects to
+malformed URLs or from HTTPS to HTTP before sending the next request.
+When the scheme, hostname or effective port changes, htp follows only a
+bodyless GET or HEAD. It drops caller headers, the Host override, URL
+credentials and Referer for the rest of the chain. A 303 can still turn
+a POST into a GET. A 307 or 308 that would replay a POST to another
+origin returns a redirect error. Same-origin redirects can replay the body.
+
+htp accepts HTTP, HTTPS, SOCKS5 and SOCKS5H proxies.
+`Proxy-Authorization` applies only to the initial HTTP or HTTPS proxy.
+htp sends it on a forward request or on CONNECT, never to a direct or
+tunneled origin. Proxy URL credentials take precedence. A bypass, a
+different proxy or a SOCKS proxy won't receive that header.
+
 ## Benchmarks
 
 `bench` defaults to a ten-second first-byte test. `loadtest` defaults to 1,000
@@ -139,6 +153,9 @@ exclude browser rendering and subresources.
 Exit status is 0 on success, 1 for configuration or execution errors, 2 for
 reports containing failures or no successful measurements, and 130 on interrupt.
 Inspect reports before sharing them. Successful URLs may contain query strings.
+Traces use standard HTTP status phrases. On transport or output failure,
+htp omits `CF-Ray` and `CF-Cache-Status` from diagnostics. Plain responses
+and raw library headers still contain the server's original data.
 
 ## Verify locally
 

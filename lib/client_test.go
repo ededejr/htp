@@ -229,6 +229,9 @@ func TestClientStrictHTTP2ThroughHTTPSProxy(t *testing.T) {
 	for _, h2 := range []bool{true, false} {
 		t.Run(fmt.Sprintf("origin-h2=%t", h2), func(t *testing.T) {
 			origin := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Proxy-Authorization") != "" {
+					t.Error("proxy credentials reached the tunneled origin")
+				}
 				if !h2 || r.ProtoMajor != 2 || r.Method != "POST" {
 					t.Errorf("unexpected origin request: %s %s", r.Method, r.Proto)
 				}
@@ -239,6 +242,9 @@ func TestClientStrictHTTP2ThroughHTTPSProxy(t *testing.T) {
 			defer origin.Close()
 
 			proxy := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Proxy-Authorization") != "Bearer proxy" {
+					t.Error("missing proxy credentials on CONNECT")
+				}
 				if r.Method != "CONNECT" || r.Host != origin.Listener.Addr().String() {
 					t.Errorf("unexpected proxy request: %s %s", r.Method, r.Host)
 					w.WriteHeader(http.StatusBadRequest)
@@ -265,11 +271,16 @@ func TestClientStrictHTTP2ThroughHTTPSProxy(t *testing.T) {
 			}))
 			defer proxy.Close()
 
-			c := testClient(t, origin.URL, RequestOptions{Protocol: "h2", Body: "test", Timeout: 2 * time.Second})
+			u, _ := url.Parse(proxy.URL)
+			c, err := newClient(origin.URL, RequestOptions{
+				Protocol: "h2", Body: "test", Timeout: 2 * time.Second,
+				Headers: http.Header{"Proxy-Authorization": {"Bearer proxy"}},
+			}, 1, http.ProxyURL(u))
+			if err != nil {
+				t.Fatal(err)
+			}
 			defer c.Close()
 			c.transport.TLSClientConfig.RootCAs = proxy.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
-			u, _ := url.Parse(proxy.URL)
-			c.transport.Proxy = http.ProxyURL(u)
 			s := c.Do(context.Background(), 1, nil)
 			if h2 && (!s.OK() || !s.ViaProxy || s.Protocol != "HTTP/2.0") {
 				t.Fatalf("expected HTTP/2 inside an HTTPS tunnel: %+v", s)
@@ -335,6 +346,7 @@ func TestClientHidesMalformedRedirectCredentials(t *testing.T) {
 		"https://user:secret@invalid/%zz?token=secret",
 		"//user:secret@invalid/%zz",
 		"/secret/%zz",
+		"https:user:secret@example.invalid",
 	} {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Location", location)
@@ -342,7 +354,7 @@ func TestClientHidesMalformedRedirectCredentials(t *testing.T) {
 		}))
 		s := testClient(t, server.URL, RequestOptions{}).Do(context.Background(), 1, nil)
 		server.Close()
-		if s.Error != "redirect" || strings.Contains(s.ErrorDetail, "secret") {
+		if s.Error != "redirect" || s.URL != server.URL || strings.Contains(s.ErrorDetail, "secret") {
 			t.Errorf("expected a sanitized redirect error: %+v", s)
 		}
 	}
@@ -416,5 +428,243 @@ func TestClientPropagatesOutputFailure(t *testing.T) {
 		if s.OK() || s.Error != "output" || s.ErrorDetail != io.ErrClosedPipe.Error() || s.Status != 200 {
 			t.Fatalf("expected output failure: %+v", s)
 		}
+	}
+}
+
+func TestClientRedirectAcrossOrigins(t *testing.T) {
+	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil || len(body) != 0 || r.Method != "GET" || r.URL.Path == "/blocked" {
+			t.Errorf("unexpected cross-origin request: %s %s, %d bytes", r.Method, r.URL.Path, len(body))
+		}
+		if r.Host == "override.test" || r.UserAgent() == "custom" || r.Referer() != "" ||
+			r.Header.Get("X-Key") != "" || r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" {
+			t.Error("forwarded private request headers")
+		}
+		if r.URL.Path == "/first" {
+			http.Redirect(w, r, "/last", http.StatusTemporaryRedirect)
+		}
+	}))
+	defer destination.Close()
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Key") == "" || r.Host != "override.test" {
+			t.Error("lost initial headers")
+		}
+		if r.URL.Path == "/read" {
+			// A scheme-relative Location can carry the original Host override.
+			http.Redirect(w, r, strings.TrimPrefix(destination.URL, "http:")+"/first", http.StatusSeeOther)
+			return
+		}
+		http.Redirect(w, r, destination.URL+"/blocked", http.StatusPermanentRedirect)
+	}))
+	defer source.Close()
+	headers := http.Header{
+		"Authorization": {"Bearer token"}, "Cookie": {"id=1"}, "X-Key": {"private"},
+		"Host": {"override.test"}, "User-Agent": {"custom"},
+	}
+	for _, opts := range []RequestOptions{{Body: "payload"}, {Method: "GET", Body: "payload"}, {Method: "DELETE"}} {
+		opts.Headers = headers
+		s := testClient(t, source.URL, opts).Do(t.Context(), 1, nil)
+		if s.Error != "redirect" || s.Status != 308 || s.URL != source.URL {
+			t.Errorf("expected a blocked redirect: %+v", s)
+		}
+	}
+	opts := RequestOptions{Body: "payload", Headers: headers}
+	s := testClient(t, source.URL+"/read?private", opts).Do(t.Context(), 1, nil)
+	if !s.OK() || s.URL != destination.URL+"/last" {
+		t.Errorf("expected a clean GET after the 303: %+v", s)
+	}
+}
+
+func TestClientSameIPv6Origin(t *testing.T) {
+	// Use a local forward proxy so the fixture also works on IPv4-only hosts.
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" {
+			http.Redirect(w, r, "http://[::1]/next", http.StatusTemporaryRedirect)
+			return
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil || string(body) != "payload" || r.Header.Get("Authorization") != "Bearer token" || r.Header.Get("Cookie") != "id=1" {
+			t.Error("lost the body or credentials across equivalent IPv6 addresses")
+		}
+	}))
+	defer proxy.Close()
+	u, _ := url.Parse(proxy.URL)
+	c, err := newClient("http://[0:0:0:0:0:0:0:1]/", RequestOptions{
+		Body: "payload", Headers: http.Header{"Authorization": {"Bearer token"}, "Cookie": {"id=1"}},
+	}, 1, http.ProxyURL(u))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if s := c.Do(t.Context(), 1, nil); !s.OK() || s.URL != "http://[::1]/next" {
+		t.Fatalf("expected same-origin replay: %+v", s)
+	}
+}
+
+func TestClientRejectsDowngradeAtEveryHop(t *testing.T) {
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("redirect sent an additional request over cleartext")
+	}))
+	defer plain.Close()
+	var secure *httptest.Server
+	secure = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" {
+			http.Redirect(w, r, secure.URL+"/second", http.StatusTemporaryRedirect)
+			return
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil || string(body) != "payload" || r.Header.Get("Authorization") != "Bearer token" || r.Method != "POST" || r.Host != "override.test" {
+			t.Error("same-origin redirect lost credentials, body, method or Host")
+		}
+		http.Redirect(w, r, plain.URL+"?secret", http.StatusTemporaryRedirect)
+	}))
+	defer secure.Close()
+	// A different spelling of the same effective port keeps the origin.
+	target := strings.Replace(secure.URL, "127.0.0.1:", "127.0.0.1:0", 1)
+	c := testClient(t, target, RequestOptions{
+		Body: "payload", Headers: http.Header{"Authorization": {"Bearer token"}, "Host": {"override.test"}},
+	})
+	c.transport.TLSClientConfig.RootCAs = secure.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
+	s := c.Do(t.Context(), 1, nil)
+	if s.Error != "redirect" || s.Status != 307 || s.URL != secure.URL+"/second" || strings.Contains(s.ErrorDetail, "secret") {
+		t.Fatalf("unexpected downgrade sample: %+v", s)
+	}
+}
+
+func TestClientRejectsInvalidProxyBeforeSending(t *testing.T) {
+	for _, address := range []string{"http://127.0.0.1:65536", "socks4://127.0.0.1:8080"} {
+		proxy, _ := url.Parse(address)
+		if _, err := newClient("http://example.test", RequestOptions{Body: "payload"}, 1, http.ProxyURL(proxy)); err == nil {
+			t.Errorf("accepted invalid proxy %s", address)
+		}
+	}
+	listener := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("unsupported proxy received a plaintext request")
+	}))
+	defer listener.Close()
+	proxy, _ := url.Parse("socks4://user:pass@" + listener.Listener.Addr().String())
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://example.test/", http.StatusFound)
+	}))
+	defer source.Close()
+	c, err := newClient(source.URL, RequestOptions{}, 1, func(r *http.Request) (*url.URL, error) {
+		if r.URL.Host == "example.test" {
+			return proxy, nil
+		}
+		return nil, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if s := c.Do(t.Context(), 1, nil); s.OK() || strings.Contains(s.ErrorDetail, "pass") {
+		t.Errorf("expected a private proxy selection error: %+v", s)
+	}
+}
+
+func TestClientDirectBypassDoesNotSendProxyHeaders(t *testing.T) {
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Proxy-Authorization") != "" || r.Header.Get("Authorization") != "Bearer origin" {
+			t.Errorf("wrong credentials at origin: %v", r.Header)
+		}
+	}))
+	defer origin.Close()
+	c := testClient(t, origin.URL, RequestOptions{Headers: http.Header{
+		"proxy-authorization": {"Bearer proxy"}, "Authorization": {"Bearer origin"},
+	}})
+	if s := c.Do(t.Context(), 1, nil); !s.OK() {
+		t.Fatal(s)
+	}
+}
+
+func TestClientProxyIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		first, next string
+		match       bool
+	}{
+		{"http://PROXY.test", "http://proxy.test:080", true},
+		{"http://[0:0:0:0:0:0:0:1]", "http://[::1]", true},
+		{"http://σ.test", "http://ς.test", false}, // Distinct DNS names despite Unicode case folding.
+		{"http://[fe80::1%25en0]", "http://[fe80::1%25EN0]", false},
+	} {
+		first, _ := url.Parse(tc.first)
+		next, _ := url.Parse(tc.next)
+		auth := proxyAuth{proxy: first, header: http.Header{"Proxy-Authorization": {"private"}}}
+		h, err := auth.connectHeader(t.Context(), next, "example.test:443")
+		if err != nil || (h.Get("Proxy-Authorization") != "") != tc.match {
+			t.Errorf("unexpected credentials for %s to %s", tc.first, tc.next)
+		}
+	}
+}
+
+func TestClientBindsCredentialsToFirstProxy(t *testing.T) {
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Proxy-Authorization") != "" {
+			t.Error("credentials sent to another proxy")
+		}
+	}))
+	defer other.Close()
+	second, _ := url.Parse(other.URL)
+	for _, basic := range []bool{false, true} {
+		want := "Bearer proxy"
+		if basic {
+			want = "Basic dTpw"
+		}
+		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if got := r.Header.Values("Proxy-Authorization"); len(got) != 1 || got[0] != want {
+				t.Errorf("forward proxy received %q, want only %q", got, want)
+			}
+			http.Redirect(w, r, "http://second.test/", http.StatusFound)
+		}))
+		first, _ := url.Parse(proxy.URL)
+		if basic {
+			first.User = url.UserPassword("u", "p")
+		}
+		c, err := newClient("http://first.test/", RequestOptions{
+			Fresh: true, Headers: http.Header{"Proxy-Authorization": {"Bearer proxy"}},
+		}, 1, func(req *http.Request) (*url.URL, error) {
+			if req.URL.Host == "first.test" {
+				return first, nil
+			}
+			return second, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := c.Do(t.Context(), 1, nil)
+		c.Close()
+		proxy.Close()
+		if !s.OK() || s.URL != "http://second.test/" || s.RemoteAddr != second.Host {
+			t.Fatalf("proxy redirect failed: %+v", s)
+		}
+	}
+}
+
+func TestClientOmitsProxyFailureText(t *testing.T) {
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "CONNECT" || r.Header.Get("Proxy-Authorization") != "Bearer private" {
+			t.Error("missing credentials on CONNECT")
+		}
+		conn, rw, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.Close()
+		rw.WriteString("HTTP/1.1 407 private\r\nContent-Length: 0\r\n\r\n")
+		rw.Flush()
+	}))
+	defer proxy.Close()
+	u, _ := url.Parse(proxy.URL)
+	c, err := newClient("https://example.test/", RequestOptions{
+		Headers: http.Header{"Proxy-Authorization": {"Bearer private"}},
+	}, 1, http.ProxyURL(u))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if s := c.Do(t.Context(), 1, nil); s.Error == "" || strings.Contains(s.ErrorDetail, "private") {
+		t.Fatalf("unexpected proxy failure: %+v", s)
 	}
 }

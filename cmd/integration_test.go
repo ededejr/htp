@@ -54,7 +54,11 @@ func TestRequestAndRepeatedTrace(t *testing.T) {
 		if err := json.Unmarshal([]byte(line), &s); err != nil {
 			t.Fatal(err)
 		}
-		if (s.Error != "") != (i == 0) || s.Reused != (i == 2) || s.CFRay != "test-FRA" || s.FirstByte == 0 || s.Total < s.FirstByte {
+		wantRay := "test-FRA"
+		if i == 0 {
+			wantRay = ""
+		}
+		if (s.Error != "") != (i == 0) || s.Reused != (i == 2) || s.CFRay != wantRay || s.FirstByte == 0 || s.Total < s.FirstByte {
 			t.Errorf("unexpected sample %d: %s", i, line)
 		}
 	}
@@ -182,6 +186,26 @@ func TestRejectInvalidPlansBeforeSendingWrites(t *testing.T) {
 		out, _, err := invoke(args...)
 		if got := requests.Swap(0); err == nil || errors.Is(err, errMeasurements) || got != 0 || out != "" {
 			t.Errorf("%v: got %d requests, stdout %q, error %v", args, got, out, err)
+		}
+	}
+}
+
+func TestTraceDoesNotEchoPrivateResponseText(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, rw, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.Close()
+		rw.WriteString("HTTP/1.1 200 private\r\nCF-Ray: /?private\r\nCF-Cache-Status: /?private\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\nprivate\r\n\r\n")
+		rw.Flush()
+	}))
+	defer server.Close()
+	for _, flag := range []string{"--trace", "--json"} {
+		out, stderr, err := invoke(server.URL+"?private", flag)
+		if !errors.Is(err, errMeasurements) || !strings.Contains(out, "200") || !strings.Contains(out, "body") || strings.Contains(out+stderr, "private") {
+			t.Errorf("%s: %q %q %v", flag, out, stderr, err)
 		}
 	}
 }
