@@ -459,9 +459,14 @@ func (c *Client) Do(ctx context.Context, sequence int, body io.Writer) Sample {
 	target.User, target.Fragment, target.RawFragment = nil, "", ""
 	// ProxyFromEnvironment is stable for the process. Resolve the final hop
 	// after redirects, including on pooled connections and NO_PROXY bypasses.
-	if s.RemoteAddr != "" && transport.Proxy != nil {
+	if transport.Proxy != nil {
 		proxy, proxyErr := transport.Proxy(req)
 		s.ViaProxy = proxyErr == nil && proxy != nil
+		// A failed tunnel handshake never reaches GotConn. Its outer and
+		// inner setup phases cannot be attributed to the serving connection.
+		if s.ViaProxy && transport.strictH2 && proxy.Scheme == "https" {
+			s.DNS, s.Connect, s.TLS = 0, 0, 0
+		}
 	}
 	if err != nil {
 		target.RawQuery, target.ForceQuery = "", false

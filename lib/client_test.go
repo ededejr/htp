@@ -284,7 +284,10 @@ func TestClientStrictHTTP2ThroughHTTPSProxy(t *testing.T) {
 			defer c.Close()
 			c.transport.TLSClientConfig.RootCAs = proxy.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
 			s := c.Do(context.Background(), 1, nil)
-			if h2 && (!s.OK() || !s.ViaProxy || s.Protocol != "HTTP/2.0") {
+			if !s.ViaProxy || s.DNS != 0 || s.Connect != 0 || s.TLS != 0 {
+				t.Fatalf("ambiguous tunnel setup timings: %+v", s)
+			}
+			if h2 && (!s.OK() || s.Protocol != "HTTP/2.0") {
 				t.Fatalf("expected HTTP/2 inside an HTTPS tunnel: %+v", s)
 			}
 			if !h2 && (s.Error != "protocol" || s.Status != 0) {
