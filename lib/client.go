@@ -117,8 +117,7 @@ type proxyAuth struct {
 }
 
 func (a *proxyAuth) matches(proxy *url.URL) bool {
-	return proxy != nil && proxy.User == nil && proxy.Scheme == a.proxy.Scheme &&
-		strings.EqualFold(proxy.Host, a.proxy.Host)
+	return proxy != nil && proxy.User == nil && sameOrigin(a.proxy, proxy)
 }
 
 func (a *proxyAuth) connectHeader(_ context.Context, proxy *url.URL, _ string) (http.Header, error) {
@@ -170,9 +169,10 @@ func (t *clientTransport) CloseIdleConnections() {
 
 var errHTTP2 = errors.New("HTTP/2 over TLS required")
 
-// ValidateTarget checks whether the request can be prepared without dialing.
+// ValidateTarget checks the request template independently of the machine
+// that will send it. NewClient also checks the local proxy configuration.
 func (opts RequestOptions) ValidateTarget(target string) error {
-	_, _, err := opts.prepare(target, http.ProxyFromEnvironment)
+	_, err := opts.template(target)
 	return err
 }
 
@@ -384,7 +384,7 @@ func (c *Client) Close() {
 func sameOrigin(a, b *url.URL) bool {
 	port := func(u *url.URL) string {
 		if p := u.Port(); p != "" {
-			return p
+			return strings.TrimLeft(p, "0")
 		}
 		if u.Scheme == "https" {
 			return "443"
