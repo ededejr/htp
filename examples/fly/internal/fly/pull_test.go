@@ -23,10 +23,7 @@ func testTunnel(t *testing.T, h http.HandlerFunc) *tunnel {
 		},
 	}
 	t.Cleanup(transport.CloseIdleConnections)
-	return &tunnel{client: &http.Client{
-		Transport:     transport,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}}
+	return &tunnel{client: &http.Client{Transport: transport}}
 }
 
 func TestInterruptedReadRetriesBeforeAck(t *testing.T) {
@@ -62,22 +59,22 @@ func TestInterruptedReadRetriesBeforeAck(t *testing.T) {
 }
 
 func TestOnlyAckValidResults(t *testing.T) {
-	for _, name := range []string{"redirect", "wrong key", "oversize", "missing sample", "bad data", "lost ACK"} {
+	for _, name := range []string{"worker limit", "wrong key", "oversize", "missing sample", "bad data", "malformed ACK redirect"} {
 		t.Run(name, func(t *testing.T) {
 			var acks atomic.Int32
 			tun := testTunnel(t, func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/ack" {
 					acks.Add(1)
-					w.WriteHeader(502)
+					w.Header().Set("Location", "http://%zz/sensitive")
+					w.WriteHeader(302)
 					return
 				}
 				if r.URL.Path != "/results" {
-					t.Error("followed redirect")
+					t.Error("unexpected worker path")
 				}
 				switch name {
-				case "redirect":
-					w.Header().Set("Location", "/other")
-					w.WriteHeader(302)
+				case "worker limit":
+					w.WriteHeader(413)
 				case "wrong key":
 					http.Error(w, "sensitive", 401)
 				case "oversize":
@@ -86,7 +83,7 @@ func TestOnlyAckValidResults(t *testing.T) {
 					fmt.Fprint(w, strings.Split(twoSamples, "\n")[0])
 				case "bad data":
 					fmt.Fprint(w, "sensitive")
-				case "lost ACK":
+				case "malformed ACK redirect":
 					fmt.Fprint(w, twoSamples)
 				}
 			})
@@ -96,7 +93,10 @@ func TestOnlyAckValidResults(t *testing.T) {
 			if err == nil || errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "sensitive") {
 				t.Fatalf("expected safe error, got %v", err)
 			}
-			if name == "lost ACK" {
+			if name == "worker limit" && !strings.Contains(err.Error(), "2 MiB") {
+				t.Fatalf("lost size diagnostic: %v", err)
+			}
+			if name == "malformed ACK redirect" {
 				if acks.Load() != 1 || len(b.Samples) != 2 {
 					t.Error("lost verified results")
 				}
@@ -104,5 +104,38 @@ func TestOnlyAckValidResults(t *testing.T) {
 				t.Error("acknowledged or used invalid results")
 			}
 		})
+	}
+}
+
+func TestCancelWhileProxyExits(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	tun := &tunnel{client: &http.Client{}, done: done}
+	cancel()
+	close(done)
+	_, err := tun.collect(ctx, "key", "iad", testPlan)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("lost cancellation when proxy also exited: %v", err)
+	}
+}
+
+func TestInterruptedReadExhausted(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	var reads atomic.Int32
+	tun := testTunnel(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/results" {
+			t.Error("unexpected acknowledgment")
+		}
+		if reads.Add(1) == 2 {
+			cancel()
+			return
+		}
+		w.Header().Set("Content-Length", "100")
+		fmt.Fprint(w, "partial")
+	})
+	_, err := tun.collect(ctx, "key", "iad", testPlan)
+	if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "interrupted") {
+		t.Fatalf("lost interrupted download or cancellation: %v", err)
 	}
 }

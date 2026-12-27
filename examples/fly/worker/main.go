@@ -59,7 +59,11 @@ func run(ctx context.Context, listen func(string, string) (net.Listener, error))
 	measure, cancel := context.WithTimeout(ctx, 180*time.Second)
 	results, err := plan.MeasureJSON(measure)
 	cancel()
-	if err != nil {
+	status := http.StatusOK
+	if errors.Is(err, probe.ErrResultsTooLarge) {
+		// Report the terminal failure privately, without any partial samples.
+		status = http.StatusRequestEntityTooLarge
+	} else if err != nil {
 		return err
 	}
 	ctx, stop := context.WithTimeout(ctx, 45*time.Second)
@@ -68,10 +72,10 @@ func run(ctx context.Context, listen func(string, string) (net.Listener, error))
 	if err != nil {
 		return err
 	}
-	return serve(ctx, ln, digest, results)
+	return serve(ctx, ln, digest, status, results)
 }
 
-func serve(ctx context.Context, ln net.Listener, digest, results []byte) error {
+func serve(ctx context.Context, ln net.Listener, digest []byte, status int, results []byte) error {
 	acked := make(chan struct{})
 	ack := sync.OnceFunc(func() { close(acked) })
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -84,6 +88,10 @@ func serve(ctx context.Context, ln net.Listener, digest, results []byte) error {
 		}
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/results":
+			if status != http.StatusOK {
+				w.WriteHeader(status)
+				return
+			}
 			w.Header().Set("Content-Type", "application/x-ndjson")
 			w.Header().Set("Content-Length", strconv.Itoa(len(results)))
 			w.Write(results)
@@ -105,9 +113,15 @@ func serve(ctx context.Context, ln net.Listener, digest, results []byte) error {
 	case err := <-done:
 		return err
 	case <-ctx.Done():
+		// Close can run before Serve has registered the listener. Wait
+		// for Serve to release it before returning to the owner.
+		server.Close()
+		<-done
 		return ctx.Err()
 	case <-acked:
 		// Let the 204 reach the controller before closing the Machine.
-		return server.Shutdown(ctx)
+		err := server.Shutdown(ctx)
+		<-done
+		return err
 	}
 }
