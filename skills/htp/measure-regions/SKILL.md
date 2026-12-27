@@ -16,7 +16,7 @@ A normal container measures from its own host.
   target. `all` is a fixed list in [Regions](../../../examples/fly/internal/probe/probe.go).
   Check the codes and total GET budget before running.
 - `--local` makes real GETs on this computer via `Plan.Measure`. It bypasses
-  the image, remote CLI parser and Machines API.
+  the worker image, private proxy and Machines API.
 - For an authorized live run, follow the runbook with a dedicated app,
   trusted image and short-lived token. Machines inherit app secrets. Use a
   public URL without tokens. Start with one region and confirm cleanup before
@@ -24,7 +24,8 @@ A normal container measures from its own host.
 
 ## Follow one result
 
-1. `Plan.Run` passes a bounded plan to each worker. Keep requests sequential
+1. `Plan.Run` passes a bounded plan to the Fly client, which sends it
+   to the worker as JSON in `HTP_PLAN`. Keep requests sequential
    per region and bound parallelism across regions. Local and remote runs
    share `Plan.MeasureJSON` and the 2 MiB batch limit.
 2. The [Fly client](../../../examples/fly/internal/fly/client.go) checks

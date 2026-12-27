@@ -199,7 +199,7 @@ func (p Plan) MeasureJSON(ctx context.Context) ([]byte, error) {
 			return nil, err
 		}
 		if data.Len() > MaxResultBytes {
-			return nil, errors.New("probe results exceed 2 MiB")
+			return nil, ErrResultsTooLarge
 		}
 	}
 	return data.Bytes(), ctx.Err()

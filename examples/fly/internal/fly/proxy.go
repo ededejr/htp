@@ -84,7 +84,12 @@ func (c *Client) proxy(ctx context.Context, flyPath string, ip netip.Addr) (*tun
 	for {
 		select {
 		case <-done:
+			// Closing the tunnel cancels ready, so inspect it first.
+			err := ready.Err()
 			t.close()
+			if err != nil {
+				return nil, fmt.Errorf("start fly proxy: %w", err)
+			}
 			return nil, errors.New("fly proxy exited during setup, check WireGuard access to the probe app")
 		case <-ready.Done():
 			t.close()

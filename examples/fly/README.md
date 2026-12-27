@@ -100,8 +100,10 @@ the target requests. It validates the sample count and timings before
 sending `POST /ack`. The worker exits after acknowledgment or 45 seconds
 after measurement, and Fly removes the Machine. Missing or invalid batches
 produce a regional error. A lost acknowledgment or cleanup error preserves
-the verified samples and reports the error. There is no persistent result
-store. The compiled controller exits 2 when any attempt or region fails.
+the verified samples and reports the error. If a batch exceeds 2 MiB, the
+worker returns HTTP 413 to the authenticated controller. It discards the
+partial batch. There is no persistent result store. The compiled controller
+exits 2 when any attempt or region fails.
 `go run` reports that exit code in its diagnostic.
 
 On cancellation the controller requests forced deletion. If it loses the

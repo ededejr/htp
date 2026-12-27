@@ -25,7 +25,7 @@ const testToken = "private-test-token"
 
 func setup(t *testing.T, target string) {
 	t.Helper()
-	plan, err := json.Marshal(probe.Plan{Target: target, Protocol: "auto", Timeout: time.Second, Count: 2})
+	plan, err := json.Marshal(probe.Plan{Target: target, Protocol: "auto", Timeout: time.Second, Count: 2, Fresh: true, Compression: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,9 +62,20 @@ func TestRejectConfigurationBeforeMeasurement(t *testing.T) {
 }
 
 func TestPrivateResults(t *testing.T) {
+	t.Run("complete", func(t *testing.T) { testResults(t, false) })
+	t.Run("too large", func(t *testing.T) { testResults(t, true) })
+}
+
+func testResults(t *testing.T, oversized bool) {
 	var attempts atomic.Int32
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		attempts.Add(1)
+		if r.Header.Get("Accept-Encoding") != "gzip" {
+			t.Error("missing compression option")
+		}
+		if oversized {
+			w.Header().Set("CF-Ray", strings.Repeat("a", 1<<20))
+		}
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
 	defer target.Close()
@@ -119,6 +130,14 @@ func TestPrivateResults(t *testing.T) {
 	request("POST", "/ack", "Bearer wrong", 401)
 	request("GET", "/ack", auth, 404)
 	request("POST", "/results", auth, 404)
+	if oversized {
+		request("GET", "/results", auth, 413)
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) || attempts.Load() != 2 {
+			t.Fatalf("unexpected oversize handling: %v after %d attempts", err, attempts.Load())
+		}
+		return
+	}
 	first := request("GET", "/results", auth, 200)
 	if !bytes.Equal(first, request("GET", "/results", auth, 200)) || attempts.Load() != 2 {
 		t.Fatal("reconnecting changed the results or repeated the probe")
@@ -129,8 +148,8 @@ func TestPrivateResults(t *testing.T) {
 	}
 	for _, line := range lines[:2] {
 		var sample lib.Sample
-		if json.Unmarshal(line, &sample) != nil || sample.Status != 503 || sample.StartedAt.IsZero() {
-			t.Error("lost failed measurement")
+		if json.Unmarshal(line, &sample) != nil || sample.Status != 503 || sample.StartedAt.IsZero() || sample.Reused {
+			t.Errorf("expected a failed request on a fresh connection: %+v", sample)
 		}
 	}
 	request("POST", "/ack", auth, 204)
@@ -140,14 +159,22 @@ func TestPrivateResults(t *testing.T) {
 }
 
 func TestUnacknowledgedResultsExpire(t *testing.T) {
+	t.Run("expired", func(t *testing.T) { checkWorkerShutdown(t, context.DeadlineExceeded) })
+	t.Run("canceled before serve", func(t *testing.T) { checkWorkerShutdown(t, context.Canceled) })
+}
+
+func checkWorkerShutdown(t *testing.T, want error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 	defer cancel()
-	if err := serve(ctx, ln, nil, nil); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("expected deadline error, got %v", err)
+	if want == context.Canceled {
+		cancel()
+	}
+	if err := serve(ctx, ln, nil, http.StatusOK, nil); !errors.Is(err, want) {
+		t.Fatalf("expected %v, got %v", want, err)
 	}
 	if err := ln.Close(); !errors.Is(err, net.ErrClosed) {
 		t.Error("worker left listener open")

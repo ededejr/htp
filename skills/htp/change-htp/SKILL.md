@@ -35,5 +35,5 @@ go test -count=1 ./cmd
 
 Use [Trace HTTP](../trace-http/SKILL.md) for a change to one observation,
 [Benchmark HTTP](../benchmark-http/SKILL.md) for load behavior, and
-[Measure regions](../measure-regions/SKILL.md) if the CLI's argument vector
-or JSON Lines schema changes.
+[Measure regions](../measure-regions/SKILL.md) if shared request options
+or the JSON Lines sample schema change.

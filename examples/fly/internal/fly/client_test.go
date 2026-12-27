@@ -35,7 +35,7 @@ func TestMain(m *testing.M) {
 	}
 	want := []string{"proxy", "worker.sock:8080", "fdaa:0:1::2", "--app", "htp-probes", "--watch-stdin", "--quiet"}
 	if !slices.Equal(os.Args[1:], want) || os.Getenv("FLY_ACCESS_TOKEN") != "FlyV1 test-secret" ||
-		os.Getenv("FLY_API_TOKEN") != "FlyV1 test-secret" || os.Getenv("HTP_PROXY_FAIL") != "" {
+		os.Getenv("FLY_API_TOKEN") != "FlyV1 test-secret" || os.Getenv("HTP_PROXY_MODE") == "proxy failed" {
 		os.Exit(1)
 	}
 	ln, err := net.Listen("unix", "worker.sock")
@@ -50,6 +50,15 @@ func TestMain(m *testing.M) {
 		}
 		fmt.Fprintf(f, "%s %s %x\n", r.Method, r.URL.Path, sha256.Sum256([]byte(token)))
 		f.Close()
+		mode := os.Getenv("HTP_PROXY_MODE")
+		if mode == "redirect" && r.URL.Path == "/results" {
+			http.Redirect(w, r, "/other", http.StatusFound)
+			return
+		}
+		if mode == "failed ACK" && r.URL.Path == "/ack" {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
 		if r.URL.Path == "/ack" {
 			w.WriteHeader(204)
 			return
@@ -89,7 +98,8 @@ func testClient(t *testing.T, handler http.HandlerFunc) *Client {
 }
 
 var testPlan = probe.Plan{
-	Target: "https://example.invalid/?a=1&b=2", Count: 2, Protocol: "auto", Timeout: 5 * time.Second,
+	Target: "https://example.invalid/?a=1&b=2", Count: 2, Protocol: "h2", Timeout: 5 * time.Second,
+	Fresh: true, Compression: true, Interval: 25 * time.Millisecond,
 }
 
 func TestOneShotRun(t *testing.T) {
@@ -162,7 +172,9 @@ func TestRunCleanup(t *testing.T) {
 		{"wrong placement", "iad", "iad"},
 		{"public address", "yyz", "private Fly"},
 		{"cancel before launch", "yyz", "context canceled"},
-		{"cancel after launch", "yyz", "context canceled"},
+		{"cancel after ACK", "yyz", "context canceled"},
+		{"failed ACK", "yyz", "502"},
+		{"redirect", "yyz", "302"},
 		{"start failed", "yyz", "start probe"},
 		{"proxy failed", "yyz", "fly proxy"},
 		{"long socket path", "yyz", "TMPDIR"},
@@ -170,9 +182,7 @@ func TestRunCleanup(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			if tc.name == "proxy failed" {
-				t.Setenv("HTP_PROXY_FAIL", "yes")
-			}
+			t.Setenv("HTP_PROXY_MODE", tc.name)
 			if tc.name == "long socket path" {
 				dir := filepath.Join(t.TempDir(), strings.Repeat("x", 104))
 				if err := os.Mkdir(dir, 0700); err != nil {
@@ -213,7 +223,20 @@ func TestRunCleanup(t *testing.T) {
 					t.Error("unexpected request")
 				}
 			})
-			_, err := client.Run(ctx, "yyz", testPlan)
+			batch, err := client.Run(ctx, "yyz", testPlan)
+			if tc.name == "failed ACK" || tc.name == "cancel after ACK" {
+				if len(batch.Samples) != 2 || batch.Samples[1].Status != 503 {
+					t.Fatal("lost validated results after delivery")
+				}
+			} else if len(batch.Samples) != 0 {
+				t.Fatal("accepted unverified results")
+			}
+			if tc.name == "redirect" {
+				calls, readErr := os.ReadFile(os.Getenv("HTP_FAKE_PROXY_LOG"))
+				if readErr != nil || !strings.HasPrefix(string(calls), "GET /results ") || strings.Count(string(calls), "\n") != 1 {
+					t.Fatalf("unexpected requests on redirect: %q %v", calls, readErr)
+				}
+			}
 			if err == nil || !strings.Contains(err.Error(), tc.wantError) || !strings.Contains(err.Error(), "def") || !strings.Contains(err.Error(), "409") || strings.Contains(err.Error(), "test-secret") {
 				t.Fatalf("expected safe probe and cleanup errors, got %v", err)
 			}
