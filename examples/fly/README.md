@@ -72,7 +72,8 @@ before expanding.
 export FLY_API_TOKEN="$(fly tokens create deploy -a "$HTP_FLY_APP" --expiry 1h)"
 go run ./examples/fly https://edede.com/ --regions iad -n 3
 fly machine list -a "$HTP_FLY_APP"
-go run ./examples/fly https://edede.com/ --regions all --parallel 3 --compression --json > regions.json
+mkdir -p dist
+go run ./examples/fly https://edede.com/ --regions all --parallel 3 --compression --json > dist/regions.json
 fly machine list -a "$HTP_FLY_APP"
 unset FLY_API_TOKEN
 ```

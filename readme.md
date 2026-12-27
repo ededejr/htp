@@ -13,7 +13,8 @@ so you do not need Go on the host.
 ```sh
 docker build --pull -t htp .
 docker run --rm htp https://edede.com/ --trace
-docker run --rm htp https://edede.com/ --count 5 --interval 1s --json > traces.jsonl
+mkdir -p dist
+docker run --rm htp https://edede.com/ --count 5 --interval 1s --json > dist/traces.jsonl
 ```
 
 The container runs as a non-root user and exits when the command finishes.
@@ -43,13 +44,15 @@ Use Go 1.26 or newer with the latest security patches.
 ```sh
 go build -o htp .
 ./htp https://edede.com/ --trace
-./htp https://edede.com/ --count 5 --interval 1s --json > traces.jsonl
+mkdir -p dist
+./htp https://edede.com/ --count 5 --interval 1s --json > dist/traces.jsonl
 ```
 
 A plain request streams the body to stdout after the status line. Use
 `-X HEAD` for response headers, `--trace` for timings or `--json` for one
 measurement per line. Repeats continue after failed attempts. Use `--count`
 or `--duration` to repeat and `--interval` to wait between requests.
+Explicit count and duration limits must be positive in every command.
 
 ```sh
 ./htp http://localhost:8080/items -H 'X-Test: demo' -d '{"item":"book"}'
@@ -86,11 +89,14 @@ individual deadlines. Interrupting the process cancels active requests.
   uses up to 16 workers per available Go CPU, capped at 256, and aims for ten
   requests per worker on fixed budgets. Set it explicitly for comparisons across machines.
 - `--rate` paces starts across the entire worker pool. Zero disables pacing.
-  This is a closed-loop test. A slow server can reduce the achieved rate.
+  A slow server can reduce the achieved rate. Missed starts do not accumulate
+  into a burst when the server catches up.
 - `--warmup N` runs N extra requests on the same pool before each measured run.
   They do not enter the measured duration, counts, failures or latency distribution.
   Warm-ups and comparison rounds also repeat writes. Use disposable test data.
-- `compare` uses the bench defaults for each side. `--rounds 2` runs A, B, B, A.
+- `compare` validates both request templates before sending any warm-ups
+  or measured requests. It uses the bench defaults for each side.
+  `--rounds 2` runs A, B, B, A.
   Each run gets its own pool. Counts, wall times and histograms are merged per side.
   Deltas are right minus left, with a null delta if either side has no successes.
 - `--json` writes one summary with run settings. `-v` writes diagnostics to stderr.
@@ -107,7 +113,9 @@ has `latency: null`.
 
 `--measure headers` times the first response byte. `--measure body` times the
 complete body. Both drain the response, so a slow download affects throughput.
-Timings include redirects. DNS, TCP, TLS and connection reuse describe the
+First byte can include an informational response such as 103 Early Hints.
+On a 101 protocol switch, htp closes the upgraded connection and records
+an HTTP failure. Timings include redirects. DNS, TCP, TLS and reuse describe the
 final hop. Missing phase timings were unobserved. When `viaProxy` is true,
 the connected peer can be the proxy. Byte counts reflect data delivered to
 the reader after any transparent decompression, excluding headers.
