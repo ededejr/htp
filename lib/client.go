@@ -155,7 +155,7 @@ func (opts RequestOptions) prepare(target string, proxy func(*http.Request) (*ur
 		return nil, nil, err
 	}
 	first, err := proxy(req)
-	if err != nil {
+	if err != nil || first != nil && !validAuthority(first) {
 		return nil, nil, errors.New("cannot select proxy for target")
 	}
 	values := req.Header.Values("Proxy-Authorization")

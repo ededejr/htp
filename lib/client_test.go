@@ -457,6 +457,14 @@ func TestClientRejectsDowngradeAtEveryHop(t *testing.T) {
 	}
 }
 
+func TestClientRejectsInvalidProxyBeforeSending(t *testing.T) {
+	proxy, _ := url.Parse("http://127.0.0.1:65536")
+	_, err := newClient("http://example.test", RequestOptions{Body: "payload"}, 1, http.ProxyURL(proxy))
+	if err == nil {
+		t.Fatal("accepted an invalid proxy port")
+	}
+}
+
 func TestClientDirectBypassDoesNotSendProxyHeaders(t *testing.T) {
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Proxy-Authorization") != "" || r.Header.Get("Authorization") != "Bearer origin" {
