@@ -35,6 +35,7 @@
   the two port strings differ only by leading zeroes.
 - Applied the same origin check to proxy credentials. Distinct Unicode DNS
   names and case-sensitive IPv6 zones must not share CONNECT credentials.
+  Expanded and compressed forms of one IPv6 address share an origin.
 - A CGI proxy configuration blocked a remote HTTP dry run. Kept local
   proxy preflight in client creation and comparison, leaving remote template
   validation independent of the controller's environment.
