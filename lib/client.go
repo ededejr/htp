@@ -475,8 +475,17 @@ func (c *Client) Do(ctx context.Context, sequence int, body io.Writer) Sample {
 			clear(next.Header)
 			next.Host = ""
 			next.URL.User = nil
-		} else if first.Host != first.URL.Host {
-			next.Host = first.Host
+		} else {
+			if first.Host != first.URL.Host {
+				next.Host = first.Host
+			}
+			// Go can strip credentials on a different spelling of the same
+			// IPv6 address. Restore explicit values only on a trusted chain.
+			for _, key := range []string{"Authorization", "Cookie", "Cookie2"} {
+				if values := first.Header[key]; len(values) > 0 {
+					next.Header[key] = values
+				}
+			}
 		}
 		if transport.Proxy != nil {
 			if _, err := checkedProxy(transport.Proxy(next)); err != nil {
