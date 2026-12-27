@@ -1,0 +1,122 @@
+package probe
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+const success = `{"startedAt":"2026-12-27T01:02:03Z","url":"https://example.invalid/","status":200,"protocol":"HTTP/2.0","bytes":42,"reused":false,"firstByteNs":5000000,"totalNs":10000000}`
+
+type sampleRunner struct {
+	command []string
+	region  string
+}
+
+func (r *sampleRunner) Run(_ context.Context, region string, command []string) ([]byte, error) {
+	r.command, r.region = command, region
+	const timeout = `{"startedAt":"2026-12-27T01:02:03.250Z","url":"https://example.invalid/","status":0,"bytes":0,"reused":false,"totalNs":500000000,"error":"timeout"}`
+	return []byte(success + "\n" + timeout + "\n"), errors.New("cleanup failed")
+}
+
+func TestRunUsesHTPRequestFlagsAndKeepsMeasurementsOnCleanupError(t *testing.T) {
+	p := Plan{
+		Target: "https://example.invalid/?a=1&b=two%20words", Protocol: "h2", Count: 2,
+		Timeout: 500 * time.Millisecond, Interval: 200 * time.Millisecond, Fresh: true, Compression: true,
+	}
+	runner := &sampleRunner{}
+	rows, err := p.Run(context.Background(), runner, []string{"iad"}, 1)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("got rows %+v, error %v", rows, err)
+	}
+	want := []string{"/htp", p.Target, "--count", "2", "--json", "--interval", "200ms",
+		"--timeout", "500ms", "--protocol", "h2", "--fresh", "--compression"}
+	if runner.region != "iad" || !slices.Equal(runner.command, want) {
+		t.Fatalf("unexpected invocation in %q: %q", runner.region, runner.command)
+	}
+	got := rows[0]
+	if got.Region != "iad" || got.Elapsed != 750*time.Millisecond || len(got.Samples) != 2 ||
+		got.Successful != 1 || got.New == nil || got.New.FirstByte.P50Ms != 5 || got.New.Total.P50Ms != 10 ||
+		got.TransportErrors != 1 || got.Error != "cleanup failed" {
+		t.Fatalf("unexpected regional result: %+v", got)
+	}
+}
+
+func TestRejectMalformedProbeOutput(t *testing.T) {
+	for name, output := range map[string]string{
+		"invalid JSON":        success[:len(success)-1],
+		"unexpected batch":    `{"region":"iad","samples":[]}`,
+		"incomplete":          "",
+		"extra sample":        success + "\n" + success,
+		"missing reused":      strings.Replace(success, `"reused":false,`, "", 1),
+		"missing first byte":  strings.Replace(success, `"firstByteNs":5000000,`, "", 1),
+		"invalid phase":       strings.Replace(success, `"bytes":`, `"dnsNs":-1,"bytes":`, 1),
+		"phase exceeds total": strings.Replace(success, `"totalNs":10000000`, `"totalNs":20`, 1),
+		"impossible duration": strings.Replace(success, `"totalNs":10000000`, `"totalNs":9223372036854775807`, 1),
+	} {
+		if _, err := decodeBatch([]byte(output), "iad", 1); err == nil {
+			t.Errorf("%s was accepted", name)
+		}
+	}
+	if _, err := decodeBatch([]byte(success+"\n"+success), "iad", 2); err == nil {
+		t.Error("accepted overlapping samples")
+	}
+	if _, err := decodeBatch([]byte(success), "iad", 2); err == nil {
+		t.Error("accepted fewer samples than requested")
+	}
+}
+
+type blockedRunner struct {
+	active  atomic.Int32
+	started chan struct{}
+}
+
+func (r *blockedRunner) Run(ctx context.Context, _ string, _ []string) ([]byte, error) {
+	r.active.Add(1)
+	defer r.active.Add(-1)
+	r.started <- struct{}{}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestRunCancelsInFlightAndSkipsQueuedRegions(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	plan := Plan{Target: "https://example.invalid", Protocol: "auto", Timeout: time.Second, Count: 2}
+	regions := []string{"sjc", "fra", "sin", "nrt"}
+	runner := &blockedRunner{started: make(chan struct{}, len(regions))}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		results, err := plan.Run(ctx, runner, regions, 2)
+		if !errors.Is(err, context.Canceled) || len(results) != len(regions) {
+			t.Errorf("expected cancellation and all regional rows: %v %v", err, results)
+			return
+		}
+		for i, row := range results {
+			if row.Requested != regions[i] || row.Error == "" || row.Successful != 0 {
+				t.Errorf("unclear canceled result %+v", row)
+			}
+		}
+	}()
+	for i := 0; i < 2; i++ {
+		select {
+		case <-runner.started:
+		case <-time.After(3 * time.Second):
+			t.Fatal("workers failed to start")
+		}
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("workers failed to stop")
+	}
+	if runner.active.Load() != 0 || len(runner.started) > 0 {
+		t.Fatal("did not join active jobs or started queued jobs")
+	}
+}

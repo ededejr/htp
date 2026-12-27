@@ -1,0 +1,187 @@
+// Command fly runs htp's container in selected Fly regions.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"text/tabwriter"
+	"time"
+
+	"github.com/ededejr/htp/examples/fly/internal/fly"
+	"github.com/ededejr/htp/examples/fly/internal/probe"
+	"github.com/spf13/cobra"
+)
+
+var errMeasurements = errors.New("one or more measurements failed")
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	err := newCommand().ExecuteContext(ctx)
+	stop()
+	switch {
+	case err == nil:
+		return
+	case errors.Is(err, context.Canceled):
+		os.Exit(130)
+	case errors.Is(err, errMeasurements):
+		os.Exit(2)
+	default:
+		fmt.Fprintln(os.Stderr, "fly:", err)
+		os.Exit(1)
+	}
+}
+
+type globalReport struct {
+	Plan     probe.Plan     `json:"plan"`
+	Regions  []string       `json:"regions"`
+	Parallel int            `json:"parallel"`
+	DryRun   bool           `json:"dryRun"`
+	Results  []probe.Result `json:"results,omitempty"`
+}
+
+func newCommand() *cobra.Command {
+	var report globalReport
+	var locations, app, image string
+	var local, asJSON bool
+	p := &report.Plan
+	cmd := &cobra.Command{
+		Use:           "fly <url>",
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		Short:         "Measure a URL from disposable Fly Machines or this computer",
+		Example:       "  go run ./examples/fly https://edede.com --regions all --dry-run\n  go run ./examples/fly https://edede.com --local --json\n  go run ./examples/fly https://edede.com --regions iad,fra,nrt --app my-probes --image registry.fly.io/my-probes:v1",
+		Args:          cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			p.Target = args[0]
+			if err := p.Validate(); err != nil {
+				return err
+			}
+			if local {
+				if cmd.Flags().Changed("regions") {
+					return errors.New("use either --local or --regions")
+				}
+				report.Regions = []string{"local"}
+				report.Parallel = 1
+			} else {
+				regions, err := probe.Regions(locations)
+				if err != nil {
+					return err
+				}
+				report.Regions = regions
+				if report.Parallel < 1 || report.Parallel > 32 {
+					return errors.New("parallel must be between 1 and 32")
+				}
+				if report.Parallel > len(regions) {
+					report.Parallel = len(regions)
+				}
+			}
+			out := cmd.OutOrStdout()
+			if report.DryRun {
+				return report.write(out, asJSON)
+			}
+			ctx := cmd.Context()
+			if local {
+				b, err := p.Measure(ctx, "local")
+				if err != nil {
+					return err
+				}
+				report.Results = []probe.Result{b.Result("local")}
+			} else {
+				if app == "" || image == "" {
+					return errors.New("specify --app and --image for a dedicated Fly probe app, or use --dry-run or --local")
+				}
+				token := os.Getenv("FLY_API_TOKEN")
+				if token == "" {
+					token = os.Getenv("FLY_ACCESS_TOKEN")
+				}
+				if token == "" {
+					return errors.New("set FLY_API_TOKEN to a deploy token scoped to the probe app")
+				}
+				client, err := fly.New(app, image, token)
+				if err != nil {
+					return err
+				}
+				report.Results, err = p.Run(ctx, client, report.Regions, report.Parallel)
+				if err != nil && len(report.Results) == 0 {
+					return err
+				}
+			}
+			if err := report.write(out, asJSON); err != nil {
+				return err
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			for _, r := range report.Results {
+				if r.Error != "" || r.Successful != p.Count {
+					return errMeasurements
+				}
+			}
+			return nil
+		},
+	}
+	f := cmd.Flags()
+	f.StringVar(&locations, "regions", "all", "Comma-separated Fly codes or all (sjc,iad,lhr,fra,sin,nrt)")
+	f.StringVar(&app, "app", os.Getenv("HTP_FLY_APP"), "Dedicated probe app (HTP_FLY_APP)")
+	f.StringVar(&image, "image", os.Getenv("HTP_FLY_IMAGE"), "Trusted probe image (HTP_FLY_IMAGE)")
+	f.IntVar(&report.Parallel, "parallel", 3, "Maximum concurrent Machines")
+	f.BoolVar(&local, "local", false, "Run one local probe without Fly")
+	f.BoolVar(&report.DryRun, "dry-run", false, "Show the plan without network access")
+	f.IntVarP(&p.Count, "count", "n", 5, "Sequential GETs per region")
+	f.DurationVar(&p.Timeout, "timeout", 5*time.Second, "Per-request deadline including body")
+	f.DurationVar(&p.Interval, "interval", 250*time.Millisecond, "Pause between GETs")
+	f.StringVar(&p.Protocol, "protocol", "auto", "HTTP protocol: auto, http/1.1 or h2")
+	f.BoolVar(&p.Fresh, "fresh", false, "Open a new connection per request")
+	f.BoolVar(&p.Compression, "compression", false, "Enable transparent gzip compression")
+	f.BoolVar(&asJSON, "json", false, "Include all individual timings as JSON")
+	return cmd
+}
+
+func (report globalReport) write(out io.Writer, asJSON bool) error {
+	if asJSON {
+		return json.NewEncoder(out).Encode(report)
+	}
+	p := report.Plan
+	if report.DryRun {
+		_, err := fmt.Fprintf(out, "Dry run · GET %s\nLocations: %s (up to %d at once)\n%d requests each · %d total · timeout %s · pause %s\nProtocol %s · fresh %t · compression %t\n",
+			p.Target, strings.Join(report.Regions, ", "), report.Parallel, p.Count, p.Count*len(report.Regions), p.Timeout, p.Interval, p.Protocol, p.Fresh, p.Compression)
+		return err
+	}
+	w := tabwriter.NewWriter(out, 0, 4, 3, ' ', 0)
+	fmt.Fprintf(w, "GET %s · p50 for completed 2xx responses\n", p.Target)
+	fmt.Fprintln(w, "REGION\tCONNECTION\tOK\tFIRST BYTE\tTOTAL\tERRORS")
+	for _, r := range report.Results {
+		failure := r.Error
+		location := r.Requested
+		for _, sample := range r.Samples {
+			if sample.ViaProxy {
+				location += " (via proxy)"
+				break
+			}
+		}
+		if r.HTTPErrors+r.TransportErrors > 0 {
+			failure = strings.TrimSpace(fmt.Sprintf("%d HTTP, %d transport  %s", r.HTTPErrors, r.TransportErrors, failure))
+		}
+		if r.Successful == 0 {
+			fmt.Fprintf(w, "%s\t-\t0\t-\t-\t%s\n", location, failure)
+			continue
+		}
+		for _, group := range []struct {
+			name  string
+			stats *probe.Timings
+		}{{"new", r.New}, {"reused", r.Reused}} {
+			if s := group.stats; s != nil {
+				fmt.Fprintf(w, "%s\t%s\t%d\t%.2f ms\t%.2f ms\t%s\n", location, group.name, s.Count, s.FirstByte.P50Ms, s.Total.P50Ms, failure)
+				failure = ""
+			}
+		}
+	}
+	return w.Flush()
+}
