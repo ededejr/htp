@@ -89,7 +89,7 @@ func measuredBatch(region string, samples []lib.Sample) (Batch, error) {
 		end = s.StartedAt.Add(s.Total)
 	}
 	elapsed := end.Sub(samples[0].StartedAt)
-	// The remote command is limited to 180 seconds, including overhead.
+	// Allow up to 30 seconds of overhead beyond the 150-second plan budget.
 	if elapsed <= 0 || elapsed > 180*time.Second {
 		return Batch{}, errors.New("invalid probe elapsed time")
 	}
@@ -196,7 +196,20 @@ func (p Plan) Measure(ctx context.Context, region string) (Batch, error) {
 
 // Runner verifies the requested placement and returns htp's JSON lines.
 type Runner interface {
-	Run(ctx context.Context, region string, command []string) ([]byte, error)
+	Run(ctx context.Context, region string, plan Plan) ([]byte, error)
+}
+
+// Command builds the argument vector for the standard htp image.
+func (p Plan) Command() []string {
+	command := []string{"/htp", p.Target, "--count", strconv.Itoa(p.Count), "--json",
+		"--interval", p.Interval.String(), "--timeout", p.Timeout.String(), "--protocol", p.Protocol}
+	if p.Fresh {
+		command = append(command, "--fresh")
+	}
+	if p.Compression {
+		command = append(command, "--compression")
+	}
+	return command
 }
 
 // Run executes a bounded number of Machines in parallel and reports results in input order.
@@ -211,14 +224,6 @@ func (p Plan) Run(ctx context.Context, runner Runner, regions []string, parallel
 	regions = codes
 	if parallel < 1 || parallel > 32 {
 		return nil, errors.New("parallel must be between 1 and 32")
-	}
-	command := []string{"/htp", p.Target, "--count", strconv.Itoa(p.Count), "--json",
-		"--interval", p.Interval.String(), "--timeout", p.Timeout.String(), "--protocol", p.Protocol}
-	if p.Fresh {
-		command = append(command, "--fresh")
-	}
-	if p.Compression {
-		command = append(command, "--compression")
 	}
 	results := make([]Result, len(regions))
 	jobs := make(chan int, len(regions))
@@ -237,7 +242,7 @@ func (p Plan) Run(ctx context.Context, runner Runner, regions []string, parallel
 					results[i] = Result{Requested: region, Error: ctx.Err().Error()}
 					continue
 				}
-				data, err := runner.Run(ctx, region, command)
+				data, err := runner.Run(ctx, region, p)
 				var b Batch
 				if len(data) > 0 || err == nil {
 					var decodeErr error

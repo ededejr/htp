@@ -17,8 +17,8 @@ type sampleRunner struct {
 	region  string
 }
 
-func (r *sampleRunner) Run(_ context.Context, region string, command []string) ([]byte, error) {
-	r.command, r.region = command, region
+func (r *sampleRunner) Run(_ context.Context, region string, p Plan) ([]byte, error) {
+	r.command, r.region = p.Command(), region
 	const timeout = `{"startedAt":"2026-12-27T01:02:03.250Z","url":"https://example.invalid/","status":0,"bytes":0,"reused":false,"totalNs":500000000,"error":"timeout"}`
 	return []byte(success + "\n" + timeout + "\n"), errors.New("cleanup failed")
 }
@@ -75,7 +75,7 @@ type blockedRunner struct {
 	started chan struct{}
 }
 
-func (r *blockedRunner) Run(ctx context.Context, _ string, _ []string) ([]byte, error) {
+func (r *blockedRunner) Run(ctx context.Context, _ string, _ Plan) ([]byte, error) {
 	r.active.Add(1)
 	defer r.active.Add(-1)
 	r.started <- struct{}{}

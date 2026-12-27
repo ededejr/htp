@@ -17,7 +17,9 @@ mkdir -p dist
 docker run --rm htp https://edede.com/ --count 5 --interval 1s --json > dist/traces.jsonl
 ```
 
-The container runs as a non-root user and exits when the command finishes.
+The final image uses `scratch` with only the static htp binary and a CA
+certificate bundle for HTTPS. It runs as a non-root user and exits when
+the command finishes. Run the executable directly since there is no shell.
 It needs outbound network access and opens no listening ports. Use public
 URLs without tokens if the platform logs the arguments or output. Run
 benchmarks only against authorized endpoints.
