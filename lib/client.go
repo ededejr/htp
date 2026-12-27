@@ -122,7 +122,7 @@ type proxyAuth struct {
 }
 
 func (a *proxyAuth) matches(proxy *url.URL) bool {
-	return proxy != nil && proxy.User == nil && SameOrigin(a.proxy, proxy)
+	return proxy != nil && proxy.User == nil && sameOrigin(a.proxy, proxy)
 }
 
 func (a *proxyAuth) connectHeader(_ context.Context, proxy *url.URL, _ string) (http.Header, error) {
@@ -397,8 +397,7 @@ func (c *Client) Close() {
 	c.transport.CloseIdleConnections()
 }
 
-// SameOrigin compares validated HTTP URLs by scheme, hostname and effective port.
-func SameOrigin(a, b *url.URL) bool {
+func sameOrigin(a, b *url.URL) bool {
 	port := func(u *url.URL) string {
 		if p := u.Port(); p != "" {
 			return strings.TrimLeft(p, "0")
@@ -435,7 +434,7 @@ func (c *Client) GetRoute(ctx context.Context, target string) (Sample, error) {
 	if err != nil {
 		return Sample{}, err
 	}
-	if c.template.Method != http.MethodGet || req.URL.User != nil || !SameOrigin(c.template.URL, req.URL) || c.opts.Body != "" || c.opts.TagParam != "" {
+	if c.template.Method != http.MethodGet || req.URL.User != nil || !sameOrigin(c.template.URL, req.URL) || c.opts.Body != "" || c.opts.TagParam != "" {
 		return Sample{}, errors.New("expected an untagged, bodyless GET on the same origin")
 	}
 	req.Header = c.template.Header
@@ -497,7 +496,7 @@ func (c *Client) Do(ctx context.Context, sequence int, body io.Writer) Sample {
 		// net/http copies the original headers on every hop, including
 		// redirects back to the first origin. Host and URL auth live separately.
 		first := via[0]
-		crossedOrigin = crossedOrigin || !SameOrigin(first.URL, next.URL)
+		crossedOrigin = crossedOrigin || !sameOrigin(first.URL, next.URL)
 		if crossedOrigin {
 			if (next.Method != http.MethodGet && next.Method != http.MethodHead) || (next.Body != nil && next.Body != http.NoBody) {
 				return errors.New("refusing cross-origin redirect with a body or method other than GET or HEAD")

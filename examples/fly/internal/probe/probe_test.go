@@ -167,6 +167,8 @@ func TestRejectImpossibleCommandSchedules(t *testing.T) {
 		{"loadtest", target, "--rate", "1"},
 		{target, "--data", strings.Repeat("x", MaxPlanBytes)},
 		{target, "--data", "\xff"},
+		{target, "--data", "a\x00b"},
+		{target, "--data", strings.Repeat("a", 128<<10)},
 	} {
 		if err := (Plan{Args: args}).Validate(); err == nil {
 			t.Fatal("accepted an invalid command schedule or payload")
@@ -180,7 +182,7 @@ func TestRejectImpossibleCommandSchedules(t *testing.T) {
 }
 
 func TestRouteOrderAndCompleteness(t *testing.T) {
-	p := Plan{Routes: []string{"https://EXAMPLE.invalid/", "https://example.invalid:443/other"}, Timeout: time.Second, Interval: time.Second, Count: 4, Seed: 4}
+	p := Plan{Routes: []string{"https://EXAMPLE.invalid/", "https://example.invalid:443/other"}, Timeout: time.Second, Rate: 1, Protocol: "auto", Count: 4, Seed: 4}
 	if err := p.Validate(); err != nil {
 		t.Fatal(err)
 	}
@@ -206,6 +208,14 @@ func TestRouteOrderAndCompleteness(t *testing.T) {
 		if _, err := p.Decode([]byte(strings.Join(invalid, "\n")), "iad"); err == nil {
 			t.Fatal("accepted missing or reordered results")
 		}
+	}
+}
+
+func TestRegionalSeedSkipsFileOrder(t *testing.T) {
+	p := Plan{Routes: []string{"https://example.invalid/"}, Count: 2, Rate: 5, Timeout: time.Second, Seed: ^uint64(0)}
+	runner := &sampleRunner{}
+	if _, err := p.Run(t.Context(), runner, []string{"iad", "lhr", "fra"}, 1); err != nil || runner.plan.Seed != 2 {
+		t.Fatalf("expected wrapped seeds to skip zero, last seed %d: %v", runner.plan.Seed, err)
 	}
 }
 
@@ -246,7 +256,7 @@ func TestRouteStopsRetainOnlyAnExplainedPrefix(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(tc.statuses[calls.Add(1)-1])
 		}))
-		p := Plan{Routes: []string{server.URL}, Count: len(tc.statuses), Interval: time.Millisecond, Timeout: time.Second}
+		p := Plan{Routes: []string{server.URL}, Count: len(tc.statuses), Rate: 1000, Protocol: "auto", Timeout: time.Second}
 		got, err := p.Measure(t.Context(), "local")
 		server.Close()
 		if err != nil || len(got.Samples) != tc.want || int(calls.Load()) != tc.want {

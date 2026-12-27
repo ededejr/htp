@@ -6,10 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
-	"math/rand/v2"
 	"net/url"
-	"slices"
+	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -19,9 +20,8 @@ import (
 )
 
 const (
-	MaxPlanBytes     = 256 << 10
-	MaxRouteRequests = 3000
-	jobLimit         = 15 * time.Minute
+	MaxPlanBytes = 256 << 10
+	jobLimit     = 15 * time.Minute
 )
 
 // Private plans travel over the authenticated tunnel instead of Machine metadata.
@@ -44,10 +44,14 @@ func (p Plan) validatePrivate() error {
 		return errors.New("choose one regional operation")
 	}
 	if p.Args != nil {
-		if p.Count != 0 || p.Fresh || p.Compression || p.Protocol != "" || p.Timeout != 0 || p.Interval != 0 || p.Seed != 0 {
+		if p.Count != 0 || p.Fresh || p.Compression || p.Protocol != "" || p.Timeout != 0 || p.Interval != 0 || p.Seed != 0 || p.Rate != 0 {
 			return errors.New("place htp flags after --")
 		}
 		for _, arg := range p.Args {
+			// Linux limits a single argument to 32 pages, including the NUL.
+			if len(arg) >= 128<<10 || strings.IndexByte(arg, 0) >= 0 {
+				return errors.New("htp arguments must be shorter than 128 KiB and contain no NUL bytes")
+			}
 			if !utf8.ValidString(arg) {
 				return errors.New("htp arguments must be valid UTF-8")
 			}
@@ -59,28 +63,17 @@ func (p Plan) validatePrivate() error {
 		}
 		return checkSchedule(m)
 	}
-	if len(p.Routes) == 0 || p.Count < 1 || p.Count > MaxRouteRequests || p.Count%len(p.Routes) != 0 {
-		return fmt.Errorf("provide whole passes totaling 1 to %d requests per region", MaxRouteRequests)
+	if len(p.Routes) == 0 || p.Count < 1 || p.Count > lib.MaxRouteRequests || p.Count%len(p.Routes) != 0 {
+		return fmt.Errorf("provide whole passes totaling 1 to %d requests per region", lib.MaxRouteRequests)
 	}
-	if p.Timeout <= 0 || p.Timeout > jobLimit || p.Interval <= 0 || p.Interval > jobLimit ||
-		time.Duration(p.Count-1)*p.Interval >= jobLimit {
+	interval, err := lib.RouteInterval(p.Rate)
+	if err != nil {
+		return err
+	}
+	if p.Interval != 0 || p.Timeout <= 0 || p.Timeout > jobLimit || time.Duration(p.Count-1)*interval >= jobLimit {
 		return errors.New("route starts and timeout must fit within 15 minutes per region")
 	}
-	var origin *url.URL
-	for i, target := range p.Routes {
-		u, err := url.Parse(target)
-		if err != nil || !utf8.ValidString(target) || u.User != nil || strings.Contains(target, "#") ||
-			(lib.RequestOptions{Protocol: p.Protocol}).ValidateTarget(target) != nil {
-			return fmt.Errorf("invalid HTTP(S) URL or protocol for route %d", i+1)
-		}
-		if i == 0 {
-			origin = u
-		}
-		if !lib.SameOrigin(origin, u) {
-			return errors.New("all routes must use the same scheme and host")
-		}
-	}
-	return nil
+	return lib.ValidateRoutes(p.Routes, p.Protocol)
 }
 
 // Reject schedules that cannot fit even with instantaneous replies. Compare
@@ -107,35 +100,8 @@ func checkSchedule(m cmd.Measurement) error {
 	return nil
 }
 
-// Shuffle each pass independently. The controller can reproduce the exact
-// order to verify each URL, even when a failed request has lost its query.
 func (p Plan) orderedRoutes() []string {
-	if len(p.Routes) == 0 {
-		return nil
-	}
-	routes := slices.Repeat(p.Routes, p.Count/len(p.Routes))
-	if p.Seed != 0 {
-		rng := rand.New(rand.NewPCG(p.Seed, 0))
-		for pass := range slices.Chunk(routes, len(p.Routes)) {
-			rng.Shuffle(len(pass), func(i, j int) { pass[i], pass[j] = pass[j], pass[i] })
-		}
-	}
-	return routes
-}
-
-// A partial route list is valid only at the same stop condition on both ends.
-type routeGuard struct{ consecutive int }
-
-func (g *routeGuard) stop(s lib.Sample) bool {
-	if s.Status == 429 || s.Status == 403 {
-		return true
-	}
-	if s.Error != "" || s.Status >= 500 {
-		g.consecutive++
-	} else {
-		g.consecutive = 0
-	}
-	return g.consecutive >= 4
+	return lib.OrderedRoutes(p.Routes, p.Count/len(p.Routes), p.Seed)
 }
 
 // CommandResult preserves binary output, diagnostics and the CLI failure code.
@@ -145,41 +111,86 @@ type CommandResult struct {
 	Stderr   []byte `json:"stderr"`
 }
 
-type commandWriter struct {
-	buf       *bytes.Buffer
-	remaining *int
-	cancel    context.CancelFunc
+// MeasureJSON uses the local CLI implementation so --local needs no installation.
+func (p Plan) MeasureJSON(ctx context.Context) ([]byte, error) {
+	return p.run(ctx, cmd.RunMeasurement)
 }
 
-func (w commandWriter) CheckSample(s lib.Sample) error {
-	return checkSampleSize(s, *w.remaining)
+// Exec runs the installed CLI once. The plan can supply arguments, never
+// an executable, shell fragment or environment.
+func (p Plan) Exec(ctx context.Context) ([]byte, error) {
+	return p.run(ctx, func(ctx context.Context, args []string, in io.Reader, out, diag io.Writer) (bool, error) {
+		child := exec.CommandContext(ctx, "htp", args...)
+		child.Stdin = in
+		child.Stdout = out
+		child.Stderr = diag
+		child.Env = []string{"HTP_MAX_OUTPUT_BYTES=" + strconv.Itoa(p.outputLimit())}
+		err := child.Run()
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			switch exit.ExitCode() {
+			case 2:
+				return true, nil
+			case cmd.ExitOutputLimit:
+				return false, ErrResultsTooLarge
+			}
+		}
+		return false, err
+	})
 }
 
-func (w commandWriter) Write(data []byte) (int, error) {
-	if len(data) > *w.remaining {
-		*w.remaining = -1
-		w.cancel()
-		return 0, ErrResultsTooLarge
+func (p Plan) outputLimit() int {
+	if len(p.Args) > 0 {
+		// Reserve room for the envelope, base64 padding and expansion.
+		return (MaxResultBytes - 64) / 4 * 3
 	}
-	*w.remaining -= len(data)
-	return w.buf.Write(data)
+	return MaxResultBytes
 }
 
-func (p Plan) runCommand(ctx context.Context) ([]byte, error) {
-	// []byte uses base64 on the wire. Reserve space for padding and the envelope.
-	remaining := (MaxResultBytes - 64) / 4 * 3
-	out, diag := bytes.NewBuffer([]byte{}), bytes.NewBuffer([]byte{})
+func (p Plan) arguments() ([]string, io.Reader) {
+	if len(p.Args) > 0 {
+		return p.Args, nil
+	}
+	flags := []string{"--timeout", p.Timeout.String(), "--protocol", p.Protocol,
+		"--fresh=" + strconv.FormatBool(p.Fresh), "--compression=" + strconv.FormatBool(p.Compression), "--json"}
+	if len(p.Routes) > 0 {
+		args := []string{"routes", "-", "--passes", strconv.Itoa(p.Count / len(p.Routes)),
+			"--rate", strconv.FormatFloat(p.Rate, 'g', -1, 64), "--seed", strconv.FormatUint(p.Seed, 10)}
+		return append(args, flags...), strings.NewReader(strings.Join(p.Routes, "\n"))
+	}
+	args := []string{p.Target, "--count", strconv.Itoa(p.Count), "--interval", p.Interval.String()}
+	return append(args, flags...), nil
+}
+
+func (p Plan) run(ctx context.Context, run func(context.Context, []string, io.Reader, io.Writer, io.Writer) (bool, error)) ([]byte, error) {
+	if err := p.Validate(); err != nil {
+		return nil, err
+	}
+	if p.Private() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, p.Budget())
+		defer cancel()
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	failed, err := cmd.RunMeasurement(ctx, p.Args, commandWriter{out, &remaining, cancel}, commandWriter{diag, &remaining, cancel})
-	if remaining < 0 || errors.Is(err, ErrResultsTooLarge) {
+	limit := cmd.LimitOutput(p.outputLimit(), cancel)
+	out, diag := bytes.NewBuffer([]byte{}), bytes.NewBuffer([]byte{})
+	args, in := p.arguments()
+	failed, err := run(ctx, args, in, limit.Writer(out), limit.Writer(diag))
+	if limit.Exceeded() || errors.Is(err, ErrResultsTooLarge) {
 		return nil, ErrResultsTooLarge
 	}
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
+	if errors.Is(err, exec.ErrNotFound) {
+		return nil, errors.New("htp is missing from PATH")
+	}
 	if err != nil {
 		return nil, errors.New("htp command failed")
+	}
+	if len(p.Args) == 0 {
+		return out.Bytes(), nil
 	}
 	result := CommandResult{Stdout: out.Bytes(), Stderr: diag.Bytes()}
 	if failed {

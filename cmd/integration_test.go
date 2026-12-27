@@ -219,7 +219,7 @@ func TestRunMeasurementRejectsNonMeasurements(t *testing.T) {
 			t.Errorf("preview accepted %v", args)
 		}
 		var out bytes.Buffer
-		failed, err := RunMeasurement(t.Context(), args, &out, &out)
+		failed, err := RunMeasurement(t.Context(), args, nil, &out, &out)
 		if failed || err == nil || out.Len() != 0 {
 			t.Errorf("%v: failed %v, error %v, output %q", args, failed, err, &out)
 		}
@@ -289,7 +289,7 @@ func TestRunMeasurement(t *testing.T) {
 		if _, err := PreviewMeasurement(tc.args); err != nil || writes.Load() != 0 {
 			t.Fatalf("preflight %v: error %v, writes %d", original, err, writes.Load())
 		}
-		failed, err := RunMeasurement(t.Context(), tc.args, &out, &stderr)
+		failed, err := RunMeasurement(t.Context(), tc.args, nil, &out, &stderr)
 		if got := writes.Swap(0); got != tc.writes || failed != tc.failed || err != nil {
 			t.Errorf("%v: failed %v, error %v, writes %d", original, failed, err, got)
 		}
@@ -302,13 +302,13 @@ func TestRunMeasurement(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if failed, err := RunMeasurement(ctx, []string{url}, nil, nil); failed || !errors.Is(err, context.Canceled) || writes.Load() != 0 {
+	if failed, err := RunMeasurement(ctx, []string{url}, nil, nil, nil); failed || !errors.Is(err, context.Canceled) || writes.Load() != 0 {
 		t.Errorf("canceled: failed %v, error %v, writes %d", failed, err, writes.Load())
 	}
 	reader, writer := io.Pipe()
 	reader.Close()
 	defer writer.Close()
-	if failed, err := RunMeasurement(t.Context(), []string{url, "-d", "{}", "--json"}, writer, nil); failed || !errors.Is(err, io.ErrClosedPipe) {
+	if failed, err := RunMeasurement(t.Context(), []string{url, "-d", "{}", "--json"}, nil, writer, nil); failed || !errors.Is(err, io.ErrClosedPipe) {
 		t.Errorf("output: failed %v, error %v", failed, err)
 	}
 }

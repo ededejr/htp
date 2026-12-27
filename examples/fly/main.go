@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"math"
 	"os"
 	"os/signal"
 	"strings"
@@ -19,6 +18,7 @@ import (
 	"github.com/ededejr/htp/cmd"
 	"github.com/ededejr/htp/examples/fly/internal/fly"
 	"github.com/ededejr/htp/examples/fly/internal/probe"
+	"github.com/ededejr/htp/lib"
 	"github.com/spf13/cobra"
 )
 
@@ -188,31 +188,21 @@ func newCommand() *cobra.Command {
 }
 
 func readRoutes(p *probe.Plan, path string, passes int, rate float64) error {
-	if rate <= 0 || math.IsNaN(rate) || rate > 1e9 || rate < 1.0/900 {
-		return errors.New("invalid route rate")
-	}
 	file, err := os.Open(path)
 	if err != nil {
 		return err
 	}
 	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, probe.MaxPlanBytes+1))
+	p.Routes, err = lib.ReadRoutes(file)
 	if err != nil {
 		return err
 	}
-	if len(data) > probe.MaxPlanBytes {
-		return errors.New("URL list exceeds 256 KiB")
-	}
-	for line := range strings.Lines(string(data)) {
-		if target := strings.TrimSpace(line); target != "" {
-			p.Routes = append(p.Routes, target)
-		}
-	}
-	if len(p.Routes) == 0 || passes < 1 || passes > probe.MaxRouteRequests/len(p.Routes) {
-		return fmt.Errorf("provide 1 to %d total route requests per region", probe.MaxRouteRequests)
+	if len(p.Routes) == 0 || passes < 1 || passes > lib.MaxRouteRequests/len(p.Routes) {
+		return fmt.Errorf("provide 1 to %d total route requests per region", lib.MaxRouteRequests)
 	}
 	p.Count = len(p.Routes) * passes
-	p.Interval = time.Duration(math.Ceil(float64(time.Second) / rate))
+	p.Interval = 0
+	p.Rate = rate
 	return nil
 }
 
@@ -220,6 +210,10 @@ func (report globalReport) write(out, diag io.Writer, asJSON bool) error {
 	p := report.Plan
 	report.Plan.Args = nil
 	report.Plan.Routes = nil
+	if len(p.Routes) > 0 {
+		p.Interval, _ = lib.RouteInterval(p.Rate)
+		report.Plan.Interval = p.Interval
+	}
 	if len(p.Args) > 0 {
 		m, err := cmd.PreviewMeasurement(p.Args)
 		if err != nil {

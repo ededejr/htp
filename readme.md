@@ -62,6 +62,18 @@ Each run starts up to 20 attempts per second across four workers.
 `bench` times the first byte. `loadtest` times the whole response.
 Both read the entire body, so a slow download affects throughput either way.
 
+### measure several pages
+
+Put one URL per line in `urls.txt`. All pages must share an origin.
+
+```sh
+./htp routes urls.txt --passes 3 --rate 5 --seed 42 --json
+```
+
+This shuffles the list on each pass and starts up to five GETs per second.
+You get one JSON line per attempt, including redirects. See the
+[route limits and stop conditions](docs/reference.md#route-lists).
+
 ### measure from other regions
 
 `htp` measures from the machine running it. Here’s how I’d collect five
@@ -78,7 +90,8 @@ attempt. Count failures separately. Group the
 [successful samples](docs/reference.md#read-a-trace) by `reused` before
 comparing regions.
 
-The [Fly example](examples/fly/README.md) uses a separate worker image.
+The [Fly example](examples/fly/README.md) builds its own image with
+`htp` on `PATH`. You can skip the Docker steps above.
 It starts a worker per region, collects results over a private network
 and removes the workers. Put any htp request, `bench`, `loadtest` or `compare`
 command after `--`. Each region runs the full command. This previews 20

@@ -85,7 +85,7 @@ type result struct {
 }
 
 func measure(ctx context.Context, plan probe.Plan) (*result, error) {
-	data, err := plan.MeasureJSON(ctx)
+	data, err := plan.Exec(ctx)
 	if errors.Is(err, probe.ErrResultsTooLarge) {
 		return &result{status: http.StatusRequestEntityTooLarge}, nil
 	}
