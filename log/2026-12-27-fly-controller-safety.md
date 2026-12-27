@@ -10,14 +10,17 @@
 ### Decisions
 - Keep operation names, HTTP status and cancellation causes. Discard raw
   transport errors and suppress the executable's default HTTP logging.
-- Require a unique Machine ID for launch and deletion. Keep cleanup available
-  for a known ID when placement or state is ambiguous.
+- Pair the Machine ID with a random per-create name. When a create reply is
+  lost or ambiguous, use a bounded list lookup for cleanup only. Never start
+  a recovered Machine or retry creation.
 
 ### Changes
 - Validate lifecycle fields at the Machines API boundary. Retain verified
   results and cleanup diagnostics after a failed acknowledgment or wait.
 - Preserve cancellation when an incomplete response arrives at the same time.
-  Document how to check for a leftover Machine.
+  Retry missing names under the separate cleanup deadline, require a single
+  match and check Fly's deletion acknowledgment. Keep manual recovery
+  instructions for an interrupted process or failed lookup.
 
 ### Verification
 - Local API and proxy fixtures reproduced reflected headers and trailers,
@@ -28,3 +31,6 @@
 - The Fly race suite, 50 repetitions of both cancellation cases in
   TestRunCleanup, `go test -race -count=1 ./...`, `go vet ./...` and a
   six-region dry run passed. No live Machines were created.
+- Reproduced the missing-ID cleanup gap and ran the recovery, lifecycle and
+  provider error tests five times with the race detector. The fixture saw
+  one deletion for the matching probe and none for ambiguous lists.

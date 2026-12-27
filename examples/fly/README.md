@@ -115,12 +115,16 @@ The controller keeps raw provider errors out of reports and suppresses
 HTTP library logs that can include response bytes. It still reports the
 failed operation, HTTP status when available and cleanup failures.
 
-On cancellation the controller requests forced deletion. It only starts
-or deletes a Machine when the creation reply identifies it unambiguously.
-A missing or repeated ID, a lost creation reply or an interruption before
-launch can leave a stopped Machine behind.
-Check `fly machine list -a "$HTP_FLY_APP"` after an interrupted run. Remove
-any leftover probe with `fly machine destroy MACHINE_ID --force -a "$HTP_FLY_APP"`.
+The controller gives each probe a random `htp-` name. It checks that name
+and the Machine ID before launch. If the reply is lost or ambiguous, the
+controller reports the failed create and looks up the name for cleanup
+only. It never repeats the create or starts a recovered Machine. It retries
+a missing match and requests forced deletion only for a unique match.
+Cleanup has its own ten-second deadline, even on cancellation.
+
+If Fly cannot confirm ownership or deletion, or the controller was killed,
+check `fly machine list -a "$HTP_FLY_APP"`. Verify the probe name before
+running `fly machine destroy MACHINE_ID --force -a "$HTP_FLY_APP"`.
 
 `all` is a fixed list of six [Fly regions](https://docs.fly.io/reference/regions)
 (`sjc,iad,lhr,fra,sin,nrt`). Use `--regions iad,fra,nrt` or other explicit
