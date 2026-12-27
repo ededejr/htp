@@ -186,7 +186,11 @@ func runRequestConfig(ctx context.Context, out io.Writer, cfg requestConfig) err
 }
 
 func formatSample(n int, s lib.Sample, trace bool) string {
-	status := s.StatusText
+	// The peer can put arbitrary text in the HTTP reason phrase.
+	var status string
+	if s.Status != 0 {
+		status = strings.TrimSpace(fmt.Sprintf("%d %s", s.Status, http.StatusText(s.Status)))
+	}
 	if s.Error != "" {
 		status = fmt.Sprintf("%s %s %s", status, s.Error, s.ErrorDetail)
 	}

@@ -86,6 +86,15 @@ duration. Use `--data` for an unambiguous body. HTTP clients follow up to
 nine redirects. A redirect or protocol-level retry can generate extra network
 requests within a single measured attempt.
 
+htp refuses redirects from HTTPS to HTTP before sending the next request.
+Other redirects can still forward bodies or custom headers across hosts.
+Use trusted targets when sending private data.
+
+`Proxy-Authorization` applies only to the initial HTTP or HTTPS proxy.
+htp sends it on a forward request or on CONNECT, never to a direct or
+tunneled origin. Proxy URL credentials take precedence. A bypass, a
+different proxy or a SOCKS proxy won't receive that header.
+
 ## Benchmarks
 
 `bench` defaults to a ten-second first-byte test. `loadtest` defaults to 1,000
@@ -139,6 +148,9 @@ exclude browser rendering and subresources.
 Exit status is 0 on success, 1 for configuration or execution errors, 2 for
 reports containing failures or no successful measurements, and 130 on interrupt.
 Inspect reports before sharing them. Successful URLs may contain query strings.
+Traces use standard HTTP status phrases. On transport or output failure,
+htp omits URI-like values in `CF-Ray` and `CF-Cache-Status`. Plain responses
+and raw library headers still contain the server's original data.
 
 ## Verify locally
 
