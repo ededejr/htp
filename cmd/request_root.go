@@ -41,7 +41,7 @@ func addRequestFlags(cmd *cobra.Command, opts *requestOptions, direct bool) {
 	}
 	f.StringVarP(&opts.Data, "data", shorthand, "", "Request body (default content type application/json)")
 	f.StringArrayVarP(&opts.Headers, "header", "H", nil, "Request header 'Name: value' (repeatable except Host, User-Agent and Content-Length). htp controls body framing")
-	f.DurationVar(&opts.Timeout, "timeout", 10*time.Second, "Per-request deadline including body download")
+	f.DurationVar(&opts.Timeout, "timeout", 10*time.Second, "Per-request deadline including redirects, download and body output")
 	f.StringVar(&opts.Protocol, "protocol", "auto", "HTTP protocol: auto, http/1.1 or h2")
 	f.BoolVar(&opts.Fresh, "fresh", false, "Open a new connection per request")
 	f.BoolVar(&opts.Compression, "compression", false, "Enable transparent gzip compression")

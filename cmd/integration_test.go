@@ -103,7 +103,7 @@ func TestCompareAlternatesAndMergesRounds(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	out, _, err := invoke("compare", server.URL+"/a", server.URL+"/b", "--rounds", "2", "-n", "1", "--json")
+	out, _, err := invoke("compare", server.URL+"/a", server.URL+"/b", "--rounds", "2", "-n", "1", "--rate", "20", "--json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,6 +116,11 @@ func TestCompareAlternatesAndMergesRounds(t *testing.T) {
 	mu.Unlock()
 	if order != "/a/b/b/a" || result.Left.Summary.Connections != 1 || result.Left.Summary.Successes != 2 || result.Right.Summary.Successes != 2 || result.Delta == nil {
 		t.Fatalf("order %s, report %s", order, out)
+	}
+	for _, side := range []labeledResult{result.Left, result.Right} {
+		if p := side.Summary.Pacing; p == nil || p.IdealStarts != 2 || p.MaxGapMs != 0 {
+			t.Fatalf("expected two independent single-start schedules: %s", out)
+		}
 	}
 	out, _, err = invoke("compare", server.URL+"/a", server.URL+"/bad", "-n", "1", "--json")
 	if !errors.Is(err, errMeasurements) || !strings.Contains(out, `"delta":null`) {

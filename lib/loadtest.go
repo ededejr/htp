@@ -62,6 +62,14 @@ type LoadSnapshot struct {
 	SlowestUs       int64          `json:"slowestUs"`
 	Statuses        map[string]int `json:"statuses"`
 	TotalLatencyUs  int64          `json:"totalLatencyUs"`
+	Pacing          *Pacing        `json:"pacing,omitempty"`
+}
+
+// Pacing compares actual starts (Requests) with an ideal schedule. MaxGapMs
+// is the longest interval between consecutive admissions in the same run.
+type Pacing struct {
+	IdealStarts int64   `json:"idealStarts"`
+	MaxGapMs    float64 `json:"maxGapMs,omitempty"`
 }
 
 // LoadSummary distinguishes attempts from successful responses. Latency and
@@ -79,6 +87,7 @@ type LoadSummary struct {
 	Fresh              int            `json:"fresh"`
 	Reused             int            `json:"reused"`
 	Latency            LatencySummary `json:"latency"`
+	Pacing             *Pacing        `json:"pacing,omitempty"`
 	Requests           int            `json:"requests"`
 	SuccessesPerSecond float64        `json:"successesPerSecond"`
 	RequestsPerSecond  float64        `json:"requestsPerSecond"`
@@ -184,14 +193,20 @@ func RunLoadTestContext(ctx context.Context, plan LoadPlan) (LoadSnapshot, time.
 	var pacer *requestPacer
 	if plan.Rate > 0 {
 		interval := time.Duration(math.Ceil(float64(time.Second) / plan.Rate))
-		pacer = &requestPacer{interval: interval, timer: time.NewTimer(interval)}
+		pacer = &requestPacer{interval: interval, timer: time.NewTimer(0)}
 		defer pacer.timer.Stop()
 	}
 	if plan.Warmup > 0 {
 		plan.runPhase(ctx, client, pacer, true)
-		// Reserve the first measured start before opening the measured window.
+		// Wait out the last warm-up interval outside the measured window.
+		// Arm the next interval only when the first measured worker starts.
 		if pacer != nil {
-			pacer.wait(ctx)
+			select {
+			case <-ctx.Done():
+				return LoadSnapshot{}, 0, ctx.Err()
+			case <-pacer.timer.C:
+				pacer.timer.Reset(0)
+			}
 		}
 		if err := ctx.Err(); err != nil {
 			return LoadSnapshot{}, 0, err
@@ -207,18 +222,31 @@ type requestPacer struct {
 	mu       sync.Mutex
 	interval time.Duration
 	timer    *time.Timer
+	starts   int
+	last     time.Time
+	maxGap   time.Duration
 }
 
-func (p *requestPacer) wait(ctx context.Context) bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+func (p *requestPacer) next(ctx context.Context) int {
 	select {
 	case <-ctx.Done():
-		return false
+		return 0
 	case <-p.timer.C:
-		p.timer.Reset(p.interval)
-		return true
 	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	deadline, timed := ctx.Deadline()
+	if ctx.Err() != nil || (timed && !now.Before(deadline)) {
+		return 0
+	}
+	if p.starts > 0 {
+		p.maxGap = max(p.maxGap, now.Sub(p.last))
+	}
+	p.starts++
+	p.last = now
+	p.timer.Reset(p.interval)
+	return p.starts
 }
 
 func (plan LoadPlan) runPhase(ctx context.Context, client *Client, pacer *requestPacer, warmup bool) (LoadSnapshot, time.Duration) {
@@ -237,6 +265,9 @@ func (plan LoadPlan) runPhase(ctx context.Context, client *Client, pacer *reques
 	recorders := make([]*statsRecorder, workers)
 	start := time.Now()
 	schedule := ctx
+	if pacer != nil {
+		pacer.starts, pacer.maxGap = 0, 0
+	}
 	if pacer != nil && duration > 0 {
 		var stop context.CancelFunc
 		schedule, stop = context.WithDeadline(ctx, start.Add(duration))
@@ -255,10 +286,13 @@ func (plan LoadPlan) runPhase(ctx context.Context, client *Client, pacer *reques
 				if count > 0 && n > count {
 					return
 				}
-				if pacer != nil && n > 1 && !pacer.wait(schedule) {
-					return
-				}
-				if ctx.Err() != nil || (duration > 0 && time.Since(start) >= duration) {
+				if pacer != nil {
+					// Assign tags on admission, not in worker scheduling order.
+					n = pacer.next(schedule)
+					if n == 0 {
+						return
+					}
+				} else if ctx.Err() != nil || (duration > 0 && time.Since(start) >= duration) {
 					return
 				}
 
@@ -289,10 +323,22 @@ func (plan LoadPlan) runPhase(ctx context.Context, client *Client, pacer *reques
 		snapshots[i] = recorder.snapshot()
 		snapshots[i].Connections = 1
 	}
-	if workers == 1 {
-		return snapshots[0], elapsed
+	snapshot := snapshots[0]
+	if workers > 1 {
+		snapshot = MergeSnapshots(snapshots)
 	}
-	return MergeSnapshots(snapshots), elapsed
+	if pacer != nil {
+		ideal := int64(count)
+		if duration > 0 {
+			// One immediate start, then one every interval strictly before the deadline.
+			slots := 1 + int64((duration-1)/pacer.interval)
+			if count == 0 || slots < ideal {
+				ideal = slots
+			}
+		}
+		snapshot.Pacing = &Pacing{IdealStarts: ideal, MaxGapMs: float64(pacer.maxGap) / float64(time.Millisecond)}
+	}
+	return snapshot, elapsed
 }
 
 func validateLoadPlan(plan LoadPlan) error {
@@ -312,12 +358,14 @@ func validateLoadPlan(plan LoadPlan) error {
 }
 
 // MergeSnapshots combines disjoint workers before calculating percentiles.
+// Mixing paced and unpaced attempts leaves the pacing comparison undefined.
 func MergeSnapshots(snapshots []LoadSnapshot) LoadSnapshot {
 	merged := LoadSnapshot{
 		Errors:   map[string]int{},
 		Statuses: map[string]int{},
 	}
 	histogram := map[int]int{}
+	unpaced := false
 
 	for _, snapshot := range snapshots {
 		merged.Bytes += snapshot.Bytes
@@ -329,6 +377,15 @@ func MergeSnapshots(snapshots []LoadSnapshot) LoadSnapshot {
 		merged.Fresh += snapshot.Fresh
 		merged.Reused += snapshot.Reused
 		merged.Requests += snapshot.Requests
+		if p := snapshot.Pacing; p != nil {
+			if merged.Pacing == nil {
+				merged.Pacing = &Pacing{}
+			}
+			merged.Pacing.IdealStarts += p.IdealStarts
+			merged.Pacing.MaxGapMs = max(merged.Pacing.MaxGapMs, p.MaxGapMs)
+		} else if snapshot.Requests > 0 {
+			unpaced = true
+		}
 		merged.TotalLatencyUs += snapshot.TotalLatencyUs
 
 		if merged.FastestUs == 0 || (snapshot.FastestUs > 0 && snapshot.FastestUs < merged.FastestUs) {
@@ -353,6 +410,9 @@ func MergeSnapshots(snapshots []LoadSnapshot) LoadSnapshot {
 	}
 
 	merged.Histogram = sortedHistogram(histogram)
+	if unpaced {
+		merged.Pacing = nil
+	}
 	return merged
 }
 
@@ -387,6 +447,7 @@ func SummarizeSnapshot(snapshot LoadSnapshot, elapsed time.Duration) LoadSummary
 		Successes:          snapshot.Successes,
 		Fresh:              snapshot.Fresh,
 		Reused:             snapshot.Reused,
+		Pacing:             snapshot.Pacing,
 		SuccessesPerSecond: safeRate(float64(snapshot.Successes), elapsedSeconds),
 		Latency: LatencySummary{
 			AverageMs: averageUs / 1000,
@@ -427,6 +488,13 @@ func FormatSummary(summary LoadSummary) string {
 	lines := []string{"Summary:"}
 	if summary.Connections > 0 {
 		lines = append(lines, fmt.Sprintf("  concurrency: %d", summary.Connections))
+	}
+	if p := summary.Pacing; p != nil {
+		line := fmt.Sprintf("  pacing: %d of %d possible starts", summary.Requests, p.IdealStarts)
+		if p.MaxGapMs > 0 {
+			line += ", longest gap " + formatMs(p.MaxGapMs)
+		}
+		lines = append(lines, line)
 	}
 	lines = append(lines,
 		fmt.Sprintf("  requests: %d (%.1f attempts/s)", summary.Requests, summary.RequestsPerSecond),
