@@ -12,10 +12,11 @@ measurement mode and the request budget. Overriding one need not change the othe
 
 - **Too many requests or wrong duration.** Follow `RunLoadTestContext` and
   `runPhase` in [loadtest.go](../../../lib/loadtest.go). Workers share one
-  pacing ticker. Warm-ups share the pool but their samples and the post-warm-up
-  pacing gap stay outside measured time. The earlier limit stops new starts.
+  timer that restarts when a worker takes a slot. Slow responses must never
+  accumulate starts. Warm-ups share the pool but their samples and the pacing
+  gap stay outside measured time. The earlier limit stops new starts.
   In-flight work drains under individual timeouts. Parent cancellation
-  interrupts workers waiting for a tick and requests already in flight.
+  interrupts waiting workers and requests already in flight.
 - **Unexpected throughput or percentiles.** Inspect the worker-local
   `statsRecorder.record` and `MergeSnapshots`. Merge bucket counts before
   ranking. Keep the 100 µs midpoint estimate within observed extrema. The

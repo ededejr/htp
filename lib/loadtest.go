@@ -181,30 +181,47 @@ func RunLoadTestContext(ctx context.Context, plan LoadPlan) (LoadSnapshot, time.
 	}
 	defer client.Close()
 
-	var ticks <-chan time.Time
+	var pacer *requestPacer
 	if plan.Rate > 0 {
-		ticker := time.NewTicker(time.Duration(math.Ceil(float64(time.Second) / plan.Rate)))
-		defer ticker.Stop()
-		ticks = ticker.C
+		interval := time.Duration(math.Ceil(float64(time.Second) / plan.Rate))
+		pacer = &requestPacer{interval: interval, timer: time.NewTimer(interval)}
+		defer pacer.timer.Stop()
 	}
 	if plan.Warmup > 0 {
-		plan.runPhase(ctx, client, ticks, true)
-		// Keep the gap after the last warmup out of the measured window.
-		if ticks != nil {
-			select {
-			case <-ctx.Done():
-			case <-ticks:
-			}
+		plan.runPhase(ctx, client, pacer, true)
+		// Reserve the first measured start before opening the measured window.
+		if pacer != nil {
+			pacer.wait(ctx)
 		}
 		if err := ctx.Err(); err != nil {
 			return LoadSnapshot{}, 0, err
 		}
 	}
-	snapshot, elapsed := plan.runPhase(ctx, client, ticks, false)
+	snapshot, elapsed := plan.runPhase(ctx, client, pacer, false)
 	return snapshot, elapsed, ctx.Err()
 }
 
-func (plan LoadPlan) runPhase(ctx context.Context, client *Client, ticks <-chan time.Time, warmup bool) (LoadSnapshot, time.Duration) {
+// A single timer paces the entire pool. Restart it when a worker actually
+// takes a slot so a slow request cannot bank ticks and trigger a burst.
+type requestPacer struct {
+	mu       sync.Mutex
+	interval time.Duration
+	timer    *time.Timer
+}
+
+func (p *requestPacer) wait(ctx context.Context) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-p.timer.C:
+		p.timer.Reset(p.interval)
+		return true
+	}
+}
+
+func (plan LoadPlan) runPhase(ctx context.Context, client *Client, pacer *requestPacer, warmup bool) (LoadSnapshot, time.Duration) {
 	count, duration, offset := plan.Requests, plan.Duration, plan.Warmup
 	workers := plan.Connections
 	if warmup {
@@ -220,7 +237,7 @@ func (plan LoadPlan) runPhase(ctx context.Context, client *Client, ticks <-chan 
 	recorders := make([]*statsRecorder, workers)
 	start := time.Now()
 	schedule := ctx
-	if ticks != nil && duration > 0 {
+	if pacer != nil && duration > 0 {
 		var stop context.CancelFunc
 		schedule, stop = context.WithDeadline(ctx, start.Add(duration))
 		defer stop()
@@ -238,12 +255,8 @@ func (plan LoadPlan) runPhase(ctx context.Context, client *Client, ticks <-chan 
 				if count > 0 && n > count {
 					return
 				}
-				if ticks != nil && n > 1 {
-					select {
-					case <-schedule.Done():
-						return
-					case <-ticks:
-					}
+				if pacer != nil && n > 1 && !pacer.wait(schedule) {
+					return
 				}
 				if ctx.Err() != nil || (duration > 0 && time.Since(start) >= duration) {
 					return
