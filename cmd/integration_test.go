@@ -54,7 +54,11 @@ func TestRequestAndRepeatedTrace(t *testing.T) {
 		if err := json.Unmarshal([]byte(line), &s); err != nil {
 			t.Fatal(err)
 		}
-		if (s.Error != "") != (i == 0) || s.Reused != (i == 2) || s.CFRay != "test-FRA" || s.FirstByte == 0 || s.Total < s.FirstByte {
+		wantRay := "test-FRA"
+		if i == 0 {
+			wantRay = ""
+		}
+		if (s.Error != "") != (i == 0) || s.Reused != (i == 2) || s.CFRay != wantRay || s.FirstByte == 0 || s.Total < s.FirstByte {
 			t.Errorf("unexpected sample %d: %s", i, line)
 		}
 	}
@@ -194,7 +198,7 @@ func TestTraceDoesNotEchoPrivateResponseText(t *testing.T) {
 			return
 		}
 		defer conn.Close()
-		rw.WriteString("HTTP/1.1 200 private\r\nCF-Ray: /?private\r\nCF-Cache-Status: /?private\r\nContent-Length: 3\r\n\r\nx")
+		rw.WriteString("HTTP/1.1 200 private\r\nCF-Ray: /?private\r\nCF-Cache-Status: /?private\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\nprivate\r\n\r\n")
 		rw.Flush()
 	}))
 	defer server.Close()

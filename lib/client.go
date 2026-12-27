@@ -405,13 +405,8 @@ func (c *Client) Do(ctx context.Context, sequence int, body io.Writer) Sample {
 	}
 	if err != nil {
 		target.RawQuery, target.ForceQuery = "", false
-		// Response metadata can echo the request URI, including its query.
-		if strings.ContainsAny(s.CFRay, "/?") {
-			s.CFRay = ""
-		}
-		if strings.ContainsAny(s.CacheStatus, "/?") {
-			s.CacheStatus = ""
-		}
+		// Response metadata and malformed trailers can echo request secrets.
+		s.CFRay, s.CacheStatus = "", ""
 		if s.Error == "" {
 			s.Error = requestError(err, s.Status != 0)
 		}
@@ -433,7 +428,11 @@ func (c *Client) Do(ctx context.Context, sequence int, body io.Writer) Sample {
 				err = errors.New("request failed, URL omitted")
 			}
 		}
-		s.ErrorDetail = err.Error()
+		if s.Error == "body" && err != io.ErrUnexpectedEOF {
+			s.ErrorDetail = "failed to read response body"
+		} else {
+			s.ErrorDetail = err.Error()
+		}
 	}
 	s.URL = target.String()
 	return s

@@ -149,7 +149,7 @@ Exit status is 0 on success, 1 for configuration or execution errors, 2 for
 reports containing failures or no successful measurements, and 130 on interrupt.
 Inspect reports before sharing them. Successful URLs may contain query strings.
 Traces use standard HTTP status phrases. On transport or output failure,
-htp omits URI-like values in `CF-Ray` and `CF-Cache-Status`. Plain responses
+htp omits `CF-Ray` and `CF-Cache-Status` from diagnostics. Plain responses
 and raw library headers still contain the server's original data.
 
 ## Verify locally
