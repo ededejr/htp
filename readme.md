@@ -72,7 +72,7 @@ Explicit count and duration limits must be positive in every command.
 | `--timeout` | Entire request including redirects and downloads. Defaults to 10s. |
 | `--protocol` | `auto` negotiates, `http/1.1` disables HTTP/2 and `h2` requires HTTP/2 over TLS. |
 | `--fresh` | Isolates each request's connection pool. DNS and CDN caches may still be warm. |
-| `--max-idle-conns N` | Caps idle connections across hosts. Zero uses concurrency. A positive value conflicts with `--fresh`. |
+| `--max-idle-conns N` | Caps idle connections across hosts in each transport. Zero uses concurrency. A positive value conflicts with `--fresh`. |
 | `--compression` | Enables Go's automatic gzip negotiation and decompression. |
 | `--tag-param KEY` | Opts into a per-request sequence in the query, replacing KEY. This changes cache keys. Leave it off for normal CDN comparisons. |
 
@@ -103,6 +103,8 @@ When a request redirects between two hosts or ports, a single idle slot
 can evict the previous connection on every hop. For a warm comparison,
 use `-c 1 --max-idle-conns 2 --warmup 1` on both sides. This can change
 the number of TLS handshakes. Per-host and in-flight limits stay the same.
+Strict HTTP/2 uses a separate transport for HTTPS proxies. If a redirect
+crosses a proxy bypass, each transport has its own idle budget.
 Load reports include `settings.maxIdleConns` for an explicit positive limit.
 
 `bench` defaults to a ten-second first-byte test. `loadtest` defaults to 1,000

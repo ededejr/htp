@@ -45,7 +45,7 @@ func addRequestFlags(cmd *cobra.Command, opts *requestOptions, direct bool) {
 	f.DurationVar(&opts.Timeout, "timeout", 10*time.Second, "Per-request deadline including redirects, download and body output")
 	f.StringVar(&opts.Protocol, "protocol", "auto", "HTTP protocol: auto, http/1.1 or h2")
 	f.BoolVar(&opts.Fresh, "fresh", false, "Open a new connection per request")
-	f.IntVar(&opts.MaxIdleConns, "max-idle-conns", 0, "Idle connection limit across hosts (0 uses concurrency)")
+	f.IntVar(&opts.MaxIdleConns, "max-idle-conns", 0, "Idle connection limit per transport across hosts (0 uses concurrency)")
 	f.BoolVar(&opts.Compression, "compression", false, "Enable transparent gzip compression")
 	f.StringVar(&opts.TagParam, "tag-param", "", "Append a sequence number under this query key (changes cache keys)")
 	f.BoolVar(&opts.JSON, "json", false, "Emit JSON (one object per request for direct requests)")
