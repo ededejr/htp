@@ -88,9 +88,13 @@ requests within a single measured attempt.
 
 htp checks the initial proxy during setup and refuses redirects to
 malformed URLs or from HTTPS to HTTP before sending the next request.
-Other redirects can still forward bodies or custom headers across hosts.
-Use trusted targets when sending private data.
+When the scheme, hostname or effective port changes, htp follows only a
+bodyless GET or HEAD. It drops caller headers, the Host override, URL
+credentials and Referer for the rest of the chain. A 303 can still turn
+a POST into a GET. A 307 or 308 that would replay a POST to another
+origin returns a redirect error. Same-origin redirects can replay the body.
 
+htp accepts HTTP, HTTPS, SOCKS5 and SOCKS5H proxies.
 `Proxy-Authorization` applies only to the initial HTTP or HTTPS proxy.
 htp sends it on a forward request or on CONNECT, never to a direct or
 tunneled origin. Proxy URL credentials take precedence. A bypass, a
