@@ -21,7 +21,9 @@ between GETs. Each request has a five-second timeout.
 
 To check the report format on this computer, run the following command. It
 makes three real requests from here without creating a Machine. Local and
-remote runs share a 2 MiB limit on the encoded batch for each region.
+remote runs share a 2 MiB limit on the encoded batch for each region. If
+the local batch exceeds this limit, the compiled controller exits 1 and
+writes a diagnostic to stderr without a report.
 
 ```sh
 go run ./examples/fly https://edede.com/ --local --fresh -n 3 --json
@@ -100,10 +102,11 @@ the target requests. It validates the sample count and timings before
 sending `POST /ack`. The worker exits after acknowledgment or 45 seconds
 after measurement, and Fly removes the Machine. Missing or invalid batches
 produce a regional error. A lost acknowledgment or cleanup error preserves
-the verified samples and reports the error. If a batch exceeds 2 MiB, the
-worker returns HTTP 413 to the authenticated controller. It discards the
-partial batch. There is no persistent result store. The compiled controller
-exits 2 when any attempt or region fails.
+the verified samples and reports the error. If a remote batch exceeds
+2 MiB, the worker discards it and returns HTTP 413 to the authenticated
+controller. The report includes a regional error and keeps the other
+regions’ results. There is no persistent result store. The compiled
+controller exits 2 when a report includes a failed attempt or region.
 `go run` reports that exit code in its diagnostic.
 
 On cancellation the controller requests forced deletion. If it loses the

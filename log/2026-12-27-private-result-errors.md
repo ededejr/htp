@@ -28,3 +28,5 @@
   passed complete and oversized batches between the worker and collector.
 - Go 1.26.12 passed the full race suite and vet. The earlier Fly run
   covered the preceding revision.
+- A local HTTP fixture with large headers confirmed that the compiled
+  controller exits 1 and emits no report for an oversized local batch.
