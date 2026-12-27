@@ -15,8 +15,9 @@
 
 ### Changes
 - Route forward and CONNECT authentication in the HTTP transport.
-- Use standard reason phrases in diagnostics and keep reflected URLs out
-  of failure metadata. Plain responses and library headers retain raw data.
+- Use standard reason phrases in diagnostics. Omit cache headers and raw
+  trailer errors on failed downloads and silence unsolicited HTTP logging
+  in the CLI. Plain responses and library headers retain raw data.
 
 ### Verification
 - Local fixtures reproduced the cleartext POST, origin header leak and
