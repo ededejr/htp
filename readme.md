@@ -7,22 +7,38 @@ I wanted to know how fast [edede.com](https://edede.com/) was from different
 parts of the world. How much of that time goes into opening a connection?
 How much do I save if I reuse it?
 
-### time a request
+### install
 
-From the repo root, build `htp` with Go 1.26 or newer and make three requests.
+[Download htp](https://github.com/ededejr/htp/releases/latest) for macOS,
+Linux or Windows. Unpack the archive and put the executable on your `PATH`.
+
+With Go 1.26 or newer, you can install the current `main` branch from anywhere.
 
 ```sh
-go build -o htp .
-./htp https://edede.com/ --trace -n 3
+go install github.com/ededejr/htp@main
 ```
 
-In one run, all three responses showed `cache=HIT`. Only the first showed
-`new` and a TLS handshake. The next two showed `reused`.
+Make sure Go’s bin directory is on your `PATH`. It defaults to `$HOME/go/bin`
+on macOS and Linux.
 
-Add `--fresh` to pay the connection cost every time, even on a cache hit.
+### time a request
 
 ```sh
-./htp https://edede.com/ --trace -n 3 --fresh
+htp https://edede.com/ --trace -n 2
+```
+
+Here are the two lines I look for, shortened from a run through a proxy.
+
+```text
+https://edede.com/ new … TLS=35.505ms first-byte=1.831997s … cache=HIT
+https://edede.com/ reused … first-byte=78.973ms … cache=HIT
+```
+
+Both requests hit the cache. Only the first needed a TLS handshake.
+To see what happens when you open a new connection each time, add `--fresh`.
+
+```sh
+htp https://edede.com/ --trace -n 2 --fresh
 ```
 
 `first-byte` measures the wait until the response starts. `total` includes
@@ -35,7 +51,7 @@ Say you have the current version running on port 8080 and a change you
 want to test on 8081.
 
 ```sh
-./htp compare http://localhost:8080/ http://localhost:8081/ \
+htp compare http://localhost:8080/ http://localhost:8081/ \
   -n 50 -c 4 --rounds 2
 ```
 
@@ -54,8 +70,8 @@ slowest requests dropped out of the calculation.
 ### test one endpoint
 
 ```sh
-./htp bench http://localhost:8080/ -n 100 -c 4 --rate 20
-./htp loadtest http://localhost:8080/ -n 100 -c 4 --rate 20
+htp bench http://localhost:8080/ -n 100 -c 4 --rate 20
+htp loadtest http://localhost:8080/ -n 100 -c 4 --rate 20
 ```
 
 Each run starts up to 20 attempts per second across four workers.
@@ -67,7 +83,7 @@ Both read the entire body, so a slow download affects throughput either way.
 Put one URL per line in `urls.txt`. All pages must share an origin.
 
 ```sh
-./htp routes urls.txt --passes 3 --rate 5 --seed 42 --json
+htp routes urls.txt --passes 3 --rate 5 --seed 42 --json
 ```
 
 This shuffles the list on each pass and starts up to five GETs per second.
@@ -77,7 +93,8 @@ You get one JSON line per attempt, including redirects. See the
 ### measure from other regions
 
 `htp` measures from the machine running it. Here’s how I’d collect five
-samples on a host in London.
+samples on a host in London. Run the Docker and Fly examples from the
+repository root.
 
 ```sh
 docker build -t htp .
