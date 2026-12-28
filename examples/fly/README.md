@@ -66,7 +66,32 @@ go run ./examples/fly --json --regions iad,lhr -- bench https://example.org/ -n 
   jq '.results[] | {region, error, report: (.command.stdout? | if . then @base64d | fromjson else null end)}'
 ```
 
-Commands after `--` have a 256 KiB encoded plan
+### measure a list of URLs
+
+Give `--urls` one absolute HTTP or HTTPS URL per line. All URLs must share an
+origin. Blank lines are ignored. Each pass visits every line once. Here’s
+a preview of 12 attempts across two regions.
+
+```sh
+printf '%s\n' https://example.org/ https://example.org/about > urls.txt
+go run ./examples/fly --regions iad,lhr --dry-run --urls urls.txt --passes 3 --rate 5 --seed 42 --json
+```
+
+The controller reads the file locally and sends the URLs over the private
+connection. Each worker feeds them to `htp routes -` on stdin. Use `--urls`
+for lists on Fly so the worker never has to open a local path.
+
+`htp routes` sends sequential GETs and records redirects without following
+them. It reuses connections unless you pass `--fresh`. By default it makes
+one pass in file order at up to five starts per second per region. Slow
+responses reduce the rate. A nonzero seed shuffles each pass independently
+using a different seed per region. Orders can coincide, especially for
+short lists. Keep the region order and seed to reproduce the sequence. Use `--json` to inspect individual samples.
+
+A 403, a 429 or four consecutive server or transport failures stop that
+region. The report keeps the completed samples and the controller exits 2.
+The other regions continue. Each region allows up to 3,000 attempts in
+list mode. Both lists and commands after `--` have a 256 KiB encoded plan
 limit and a 15-minute execution deadline. Each argument must be valid UTF-8,
 shorter than 128 KiB and free of NUL bytes. Leave room for slow responses.
 If the deadline or output limit is reached, earlier requests may already
@@ -142,7 +167,7 @@ address on port 8080. Other peers on the network may reach that socket.
 All endpoints require a random token unique to the Machine. Only its
 SHA-256 digest goes into the Machine configuration.
 
-For a command after `--`, the controller sends the plan through
+For `--urls` or a command after `--`, the controller sends the plan through
 the tunnel with `PUT /plan`. The worker accepts one plan, acknowledges an
 identical retry without repeating the operation, and rejects changes.
 It exits after 45 seconds if no plan arrives. The original single-URL form

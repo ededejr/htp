@@ -62,6 +62,18 @@ Each run starts up to 20 attempts per second across four workers.
 `bench` times the first byte. `loadtest` times the whole response.
 Both read the entire body, so a slow download affects throughput either way.
 
+### measure several pages
+
+Put one URL per line in `urls.txt`. All pages must share an origin.
+
+```sh
+./htp routes urls.txt --passes 3 --rate 5 --seed 42 --json
+```
+
+This shuffles the list on each pass and starts up to five GETs per second.
+You get one JSON line per attempt, including redirects. See the
+[route limits and stop conditions](docs/reference.md#route-lists).
+
 ### measure from other regions
 
 `htp` measures from the machine running it. Here’s how I’d collect five
@@ -88,6 +100,8 @@ requests in each of two regions without contacting Fly or the site.
 ```sh
 go run ./examples/fly --regions iad,lhr --dry-run -- bench https://edede.com/ -n 20
 ```
+
+To check several pages, give the controller a [list of URLs](examples/fly/README.md#measure-a-list-of-urls).
 
 See the [CLI reference](docs/reference.md) for request options, JSON fields,
 exit codes and how `htp` counts failures.

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/ededejr/htp/lib"
@@ -31,28 +32,29 @@ type Measurement struct {
 // without selecting local proxies or sending requests.
 func PreviewMeasurement(args []string) (Measurement, error) {
 	var preview Measurement
-	err := executeMeasurement(context.Background(), args, nil, nil, &preview)
+	err := executeMeasurement(context.Background(), args, nil, nil, nil, &preview)
 	return preview, err
 }
 
 // RunMeasurement accepts the arguments after htp. It reports failed=true
 // for CLI exit 2, leaving the report on stdout. Setup, execution and
-// cancellation errors return failed=false. Nil writers discard output.
-func RunMeasurement(ctx context.Context, args []string, stdout, stderr io.Writer) (failed bool, err error) {
-	err = executeMeasurement(ctx, args, stdout, stderr, nil)
+// cancellation errors return failed=false. Nil input is empty and nil writers discard output.
+func RunMeasurement(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) (failed bool, err error) {
+	err = executeMeasurement(ctx, args, stdin, stdout, stderr, nil)
 	if errors.Is(err, errMeasurements) {
 		return true, nil
 	}
 	return false, err
 }
 
-func executeMeasurement(ctx context.Context, args []string, stdout, stderr io.Writer, preview *Measurement) error {
+func executeMeasurement(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, preview *Measurement) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	root := newRootCommand(preview)
 	// A nil argument slice tells Cobra to read os.Args.
 	root.SetArgs(append([]string{}, args...))
+	root.SetIn(cmp.Or(stdin, io.Reader(strings.NewReader(""))))
 	root.SetOut(cmp.Or(stdout, io.Discard))
 	root.SetErr(cmp.Or(stderr, io.Discard))
 

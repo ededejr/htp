@@ -28,7 +28,7 @@ during one attempt.
 | `--compression` | Enables automatic gzip negotiation and decompression. |
 | `--tag-param KEY` | Sets the query parameter to a sequence number. This can change the cache key. |
 
-`--data` sets the body in every command. The shortcut `-d` means data for
+`--data` sets the request body except in `routes`, which only sends GETs. The shortcut `-d` means data for
 a direct request and duration for `bench`, `loadtest` and `compare`.
 
 Encode query spaces as `%20` or `+`. Use ports 1 through 65535. A `Host`
@@ -119,9 +119,28 @@ With no successes, `latency` is null. If either side has none, `delta` is null.
 Percentiles use nearest ranks in 100 µs buckets, with midpoints clamped to the
 observed range. A few samples tell you little about p99.
 
+### route lists
+
+Run `htp routes urls.txt` or pipe a list into `htp routes -`. Each nonblank
+line must be an absolute HTTP or HTTPS URL without credentials or a
+fragment. All URLs must share a scheme, host and effective port. The list
+can contain up to 256 KiB. The CLI checks it before sending a request.
+
+Each pass visits the lines in order. Use `--passes` to repeat the list or a
+nonzero `--seed` to shuffle each pass reproducibly. The default is one pass.
+The limit is 3,000 attempts across all passes.
+
+Requests run one at a time with a five-second timeout. `--rate` limits starts
+per second (default 5). Use `--timeout`, `--protocol`, `--fresh` and
+`--compression` as for direct requests. `--json` writes one sample per line.
+A 403, a 429 or four consecutive server or transport errors end the run
+early. Exit 2 includes failures such as redirects. Completed samples stay
+on stdout.
+
 ### redirects and proxies
 
-`htp` follows up to nine redirects. It rejects malformed URLs and HTTPS to
+`htp routes` records redirects without following them. Other commands
+follow up to nine redirects. It rejects malformed URLs and HTTPS to
 HTTP downgrades. Same-origin redirects can replay a body.
 
 When the scheme, hostname or effective port changes, `htp` follows only

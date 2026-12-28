@@ -2,7 +2,9 @@ package probe
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -180,6 +182,60 @@ func TestRejectImpossibleCommandSchedules(t *testing.T) {
 	}
 }
 
+func TestRouteOrderAndCompleteness(t *testing.T) {
+	p := Plan{Routes: []string{"https://EXAMPLE.invalid/", "https://example.invalid:443/other"}, Timeout: time.Second, Rate: 1, Protocol: "auto", Count: 4, Seed: 4}
+	if err := p.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	order := p.orderedRoutes()
+	if !reflect.DeepEqual(order, p.orderedRoutes()) || len(order) != 4 || order[0] == order[1] || order[2] == order[3] {
+		t.Fatalf("invalid passes %v", order)
+	}
+	var lines []string
+	for i, target := range order {
+		line := strings.Replace(success, "https://example.invalid/", target, 1)
+		lines = append(lines, strings.Replace(line, "02:03", fmt.Sprintf("02:0%d", i), 1))
+	}
+	if _, err := p.Decode([]byte(strings.Join(lines, "\n")), "iad"); err != nil {
+		t.Fatal(err)
+	}
+	// Change only URLs, leaving timestamps in a valid sequence.
+	swapped := []string{
+		strings.Replace(lines[0], order[0], order[1], 1),
+		strings.Replace(lines[1], order[1], order[0], 1),
+		lines[2], lines[3],
+	}
+	for _, invalid := range [][]string{lines[:3], swapped} {
+		if _, err := p.Decode([]byte(strings.Join(invalid, "\n")), "iad"); err == nil {
+			t.Fatal("accepted missing or reordered results")
+		}
+	}
+}
+
+func TestRegionalPlanIncludesLargestSeed(t *testing.T) {
+	p := Plan{Routes: []string{"https://example.invalid/"}, Seed: 9, Rate: 5, Count: 1, Protocol: "auto", Timeout: time.Second}
+	data, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Routes[0] += strings.Repeat("x", MaxPlanBytes-len(data))
+	if err := p.ValidateRegions(1); err != nil {
+		t.Fatal(err)
+	}
+	runner := &sampleRunner{}
+	if _, err := p.Run(t.Context(), runner, []string{"iad", "fra"}, 1); err == nil || runner.region != "" {
+		t.Fatalf("started a region before checking seed 10: %v", err)
+	}
+}
+
+func TestRegionalSeedSkipsFileOrder(t *testing.T) {
+	p := Plan{Routes: []string{"https://example.invalid/"}, Count: 2, Rate: 5, Timeout: time.Second, Seed: ^uint64(0)}
+	runner := &sampleRunner{}
+	if _, err := p.Run(t.Context(), runner, []string{"iad", "lhr", "fra"}, 1); err != nil || runner.plan.Seed != 2 {
+		t.Fatalf("expected wrapped seeds to skip zero, last seed %d: %v", runner.plan.Seed, err)
+	}
+}
+
 func TestCommandOutputIsBounded(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/header" {
@@ -200,6 +256,28 @@ func TestCommandOutputIsBounded(t *testing.T) {
 	for _, wire := range []string{`{"exitCode":0}`, `{"exitCode":0,"stdout":"","stderr":""}`, `{"exitCode":1,"stdout":"e30K","stderr":""}`, `{"stdout":"e30K","stderr":""}`} {
 		if _, err := p.Decode([]byte(wire), "iad"); err == nil {
 			t.Fatal("accepted incomplete command output")
+		}
+	}
+}
+
+func TestRouteStopsRetainOnlyAnExplainedPrefix(t *testing.T) {
+	for _, tc := range []struct {
+		statuses []int
+		want     int
+	}{
+		{[]int{403, 200}, 1},
+		{[]int{500, 502, 503, 504, 200}, 4},
+		{[]int{500, 502, 200, 503, 504, 200}, 6},
+	} {
+		var calls atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(tc.statuses[calls.Add(1)-1])
+		}))
+		p := Plan{Routes: []string{server.URL}, Count: len(tc.statuses), Rate: 1000, Protocol: "auto", Timeout: time.Second}
+		got, err := p.Measure(t.Context(), "local")
+		server.Close()
+		if err != nil || len(got.Samples) != tc.want || int(calls.Load()) != tc.want {
+			t.Errorf("statuses %v, got %d samples and %d attempts, want %d: %v", tc.statuses, len(got.Samples), calls.Load(), tc.want, err)
 		}
 	}
 }

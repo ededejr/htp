@@ -16,9 +16,12 @@ import (
 	"github.com/ededejr/htp/lib"
 )
 
-// Plan describes a single URL or an htp command for local and Fly runs.
+// Plan describes a single URL, a route list or an htp command for local and Fly runs.
 type Plan struct {
 	Args        []string      `json:"args,omitempty"`
+	Routes      []string      `json:"routes,omitempty"`
+	Rate        float64       `json:"rate,omitempty"`
+	Seed        uint64        `json:"seed,omitempty"`
 	Target      string        `json:"target"`
 	Count       int           `json:"count"`
 	Interval    time.Duration `json:"intervalNs"`
@@ -39,12 +42,18 @@ type Batch struct {
 // DecodeBatch reads one htp --json record per request. The runner has
 // already verified placement, so only it supplies the region.
 func DecodeBatch(data []byte, region string, count int) (Batch, error) {
+	return decodeBatch(data, region, count, 180*time.Second, false)
+}
+
+func decodeBatch(data []byte, region string, count int, limit time.Duration, routes bool) (Batch, error) {
 	if count < 1 {
 		return Batch{}, errors.New("expected at least one probe sample")
 	}
 	samples := make([]lib.Sample, 0, count)
+	var guard lib.RouteGuard
+	var stopped bool
 	for line := range bytes.Lines(data) {
-		if len(samples) == count {
+		if stopped || len(samples) == count {
 			return Batch{}, errors.New("too many probe samples")
 		}
 		// These fields can legitimately be zero, but omitting one could
@@ -74,14 +83,12 @@ func DecodeBatch(data []byte, region string, count int) (Batch, error) {
 			}
 		}
 		samples = append(samples, s)
+		stopped = routes && guard.Stop(s)
 	}
-	if len(samples) != count {
+	if !stopped && len(samples) != count {
 		return Batch{}, fmt.Errorf("received %d of %d probe samples", len(samples), count)
 	}
-	return measuredBatch(region, samples)
-}
 
-func measuredBatch(region string, samples []lib.Sample) (Batch, error) {
 	var end time.Time
 	for _, s := range samples {
 		if s.StartedAt.Before(end) {
@@ -90,8 +97,7 @@ func measuredBatch(region string, samples []lib.Sample) (Batch, error) {
 		end = s.StartedAt.Add(s.Total)
 	}
 	elapsed := end.Sub(samples[0].StartedAt)
-	// Allow up to 30 seconds of overhead beyond the 150-second plan budget.
-	if elapsed <= 0 || elapsed > 180*time.Second {
+	if elapsed <= 0 || elapsed > limit {
 		return Batch{}, errors.New("invalid probe elapsed time")
 	}
 	return Batch{Region: region, Samples: samples, Elapsed: elapsed}, nil
@@ -184,16 +190,39 @@ type Runner interface {
 	Run(ctx context.Context, region string, plan Plan) (Batch, error)
 }
 
+func (p Plan) forRegion(i int) Plan {
+	if p.Seed != 0 {
+		seed := p.Seed + uint64(i)
+		// Zero means file order. Skip it when the seed wraps.
+		if seed < p.Seed {
+			seed++
+		}
+		p.Seed = seed
+	}
+	return p
+}
+
+// ValidateRegions checks the largest encoded plan before any Machine
+// starts. A derived seed can have more digits than the supplied seed.
+func (p Plan) ValidateRegions(count int) error {
+	largest := p.Seed
+	for i := 1; i < count; i++ {
+		largest = max(largest, p.forRegion(i).Seed)
+	}
+	p.Seed = largest
+	return p.Validate()
+}
+
 // Run executes a bounded number of Machines in parallel and reports results in input order.
 func (p Plan) Run(ctx context.Context, runner Runner, regions []string, parallel int) ([]Result, error) {
-	if err := p.Validate(); err != nil {
-		return nil, err
-	}
 	codes, err := Regions(strings.Join(regions, ","))
 	if err != nil {
 		return nil, err
 	}
 	regions = codes
+	if err := p.ValidateRegions(len(regions)); err != nil {
+		return nil, err
+	}
 	if parallel < 1 || parallel > 32 {
 		return nil, errors.New("parallel must be between 1 and 32")
 	}
@@ -214,7 +243,7 @@ func (p Plan) Run(ctx context.Context, runner Runner, regions []string, parallel
 					results[i] = Result{Requested: region, Error: ctx.Err().Error()}
 					continue
 				}
-				b, err := runner.Run(ctx, region, p)
+				b, err := runner.Run(ctx, region, p.forRegion(i))
 				results[i] = b.Result(region)
 				if err != nil {
 					results[i].Error = err.Error()

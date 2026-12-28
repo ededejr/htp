@@ -169,6 +169,31 @@ func TestCancelInstalledCommand(t *testing.T) {
 	}
 }
 
+func TestInstalledRoutes(t *testing.T) {
+	installHTP(t)
+	var hits atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := hits.Add(1)
+		want := []string{"/b?x=2", "/a", "/c", "/c", "/b?x=2", "/a"}
+		if n > int32(len(want)) || r.RequestURI != want[n-1] {
+			t.Errorf("unexpected route %d: %s", n, r.RequestURI)
+		}
+		if n == 6 {
+			w.WriteHeader(http.StatusTooManyRequests)
+		}
+	}))
+	defer target.Close()
+	p := probe.Plan{Routes: []string{target.URL + "/a", target.URL + "/b?x=2", target.URL + "/c"}, Count: 9, Seed: 42, Rate: 100, Protocol: "auto", Timeout: time.Second}
+	data, err := p.Exec(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch, err := p.Decode(data, "iad")
+	if err != nil || len(batch.Samples) != 6 || batch.Samples[5].Status != 429 || hits.Load() != 6 {
+		t.Fatalf("expected a verified six-sample prefix, got %d samples and %d requests: %v", len(batch.Samples), hits.Load(), err)
+	}
+}
+
 func TestPrivateResults(t *testing.T) {
 	installHTP(t)
 	t.Run("complete", func(t *testing.T) { testResults(t, false) })

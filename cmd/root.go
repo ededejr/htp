@@ -61,7 +61,7 @@ func newRootCommand(preview *Measurement) *cobra.Command {
 	flags.DurationVar(&opts.Interval, "interval", 0, "Pause between requests")
 	flags.DurationVar(&opts.Duration, "duration", 0, "Issue sequential requests for a positive duration")
 	flags.IntVarP(&opts.Count, "count", "n", 0, "Positive number of sequential requests")
-	root.AddCommand(newBenchCommand(preview), newLoadCommand(preview), newCompareCommand(preview))
+	root.AddCommand(newBenchCommand(preview), newLoadCommand(preview), newCompareCommand(preview), newRoutesCommand(preview))
 	return root
 }
 
@@ -81,7 +81,16 @@ func Execute() {
 		root.SetOut(limit.Writer(os.Stdout))
 		root.SetErr(limit.Writer(os.Stderr))
 	}
-	err := root.ExecuteContext(ctx)
+	// A pipe may never deliver EOF, even after its context is canceled.
+	// Only the executable can terminate a blocked stdin read this way.
+	done := make(chan error, 1)
+	go func() { done <- root.ExecuteContext(ctx) }()
+	var err error
+	select {
+	case err = <-done:
+	case <-ctx.Done():
+		err = ctx.Err()
+	}
 	stop()
 	switch {
 	case limit != nil && limit.Exceeded():

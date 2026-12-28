@@ -71,10 +71,12 @@ func (s Sample) OK() bool {
 
 // Client owns a connection pool and an immutable request template.
 type Client struct {
+	epoch       time.Time
 	transport   *clientTransport
 	template    *http.Request
 	opts        RequestOptions
 	summaryOnly bool
+	routeGET    bool
 }
 
 // net/http can put a speculative dial into the idle pool before any request
@@ -383,6 +385,7 @@ func newClient(target string, opts RequestOptions, concurrency int, proxy func(*
 		tr.GetProxyConnectHeader = auth.connectHeader
 	}
 	return &Client{
+		epoch:     time.Now(),
 		transport: tr,
 		template:  req,
 		opts:      opts,
@@ -421,6 +424,26 @@ func sameOrigin(a, b *url.URL) bool {
 		return strings.ToLower(h)
 	}
 	return a.Scheme == b.Scheme && host(a) == host(b) && port(a) == port(b)
+}
+
+// GetRoute measures one GET on the same origin without following redirects.
+// It shares the original connection pool, leaving the default target unchanged.
+func (c *Client) GetRoute(ctx context.Context, target string) (Sample, error) {
+	// Another spelling of the same origin can change NO_PROXY matching.
+	req, _, err := (RequestOptions{Protocol: c.opts.Protocol}).prepare(target, c.transport.Proxy)
+	if err != nil {
+		return Sample{}, err
+	}
+	if c.template.Method != http.MethodGet || req.URL.User != nil || !sameOrigin(c.template.URL, req.URL) || c.opts.Body != "" || c.opts.TagParam != "" {
+		return Sample{}, errors.New("expected an untagged, bodyless GET on the same origin")
+	}
+	req.Header = c.template.Header
+	if c.template.Host != c.template.URL.Host {
+		req.Host = c.template.Host
+	}
+	route := *c
+	route.template, route.routeGET = req, true
+	return route.Do(ctx, 0, nil), nil
 }
 
 // Do streams the response to body, or discards it when body is nil. Concurrent
@@ -505,9 +528,25 @@ func (c *Client) Do(ctx context.Context, sequence int, body io.Writer) Sample {
 		return nil
 	}
 
-	resp, err := client.Do(req)
+	var resp *http.Response
+	var err error
+	if c.routeGET {
+		// Client.Do parses Location even with ErrUseLastResponse. A malformed
+		// redirect is still a measurable response at the requested route.
+		resp, err = transport.RoundTrip(req)
+		if err != nil {
+			err = &url.Error{Op: req.Method, Err: err}
+		}
+	} else {
+		resp, err = client.Do(req)
+	}
 	s := trace.snapshot()
 	s.StartedAt = start.UTC()
+	if c.routeGET {
+		// Durations use the monotonic clock. Anchor route starts to a single
+		// UTC reading too, so wall-clock corrections cannot create overlaps.
+		s.StartedAt = c.epoch.Add(start.Sub(c.epoch)).UTC()
+	}
 	if resp != nil {
 		s.Status = resp.StatusCode
 		if !c.summaryOnly {
