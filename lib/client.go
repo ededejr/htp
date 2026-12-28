@@ -270,6 +270,9 @@ func setRequestHeaders(req *http.Request, headers http.Header) error {
 }
 
 func (opts RequestOptions) template(target string) (*http.Request, error) {
+	if opts.Timeout < 0 {
+		return nil, errors.New("timeout cannot be negative")
+	}
 	if opts.MaxIdleConns < 0 {
 		return nil, errors.New("max idle connections must be nonnegative")
 	}
@@ -333,9 +336,6 @@ func NewClient(target string, opts RequestOptions, concurrency int) (*Client, er
 func newClient(target string, opts RequestOptions, concurrency int, proxy func(*http.Request) (*url.URL, error)) (*Client, error) {
 	if concurrency < 1 {
 		return nil, errors.New("connections must be at least 1")
-	}
-	if opts.Timeout < 0 {
-		return nil, errors.New("timeout cannot be negative")
 	}
 	if opts.Timeout == 0 {
 		opts.Timeout = 10 * time.Second

@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -52,6 +54,13 @@ func TestMain(m *testing.M) {
 		fmt.Fprintf(f, "%s %s %x\n", r.Method, r.URL.Path, sha256.Sum256([]byte(token)))
 		f.Close()
 		mode := os.Getenv("HTP_PROXY_MODE")
+		if mode == "plan rejected" {
+			if r.Method != "PUT" || r.URL.Path != "/plan" {
+				os.Exit(1)
+			}
+			http.Error(w, "test-secret", http.StatusBadRequest)
+			return
+		}
 		if mode == "redirect" && r.URL.Path == "/results" {
 			http.Redirect(w, r, "/other", http.StatusFound)
 			return
@@ -134,7 +143,7 @@ func TestOneShotRun(t *testing.T) {
 			cfg := create.Config
 			var plan probe.Plan
 			digest = cfg.Env["HTP_TOKEN_SHA256"]
-			if len(digest) != 64 || len(cfg.Env) != 3 || cfg.Env["HTP_REGION"] != "yyz" || json.Unmarshal([]byte(cfg.Env["HTP_PLAN"]), &plan) != nil || plan != testPlan ||
+			if len(digest) != 64 || len(cfg.Env) != 3 || cfg.Env["HTP_REGION"] != "yyz" || json.Unmarshal([]byte(cfg.Env["HTP_PLAN"]), &plan) != nil || !reflect.DeepEqual(plan, testPlan) ||
 				create.Region != "yyz" || !create.SkipLaunch || cfg.Image != "registry.fly.io/htp-probes:1" ||
 				!cfg.AutoDestroy || cfg.Restart.Policy != "no" || len(cfg.Services) != 0 ||
 				!slices.Equal(cfg.Init.Exec, []string{"/htp-worker"}) {
@@ -306,6 +315,7 @@ func TestRunCleanup(t *testing.T) {
 		{"failed ACK", "yyz", "502"},
 		{"redirect", "yyz", "302"},
 		{"start failed", "yyz", "start probe"},
+		{"plan rejected", "yyz", "send private plan: HTTP 400"},
 		{"proxy failed", "yyz", "fly proxy"},
 		{"long socket path", "yyz", "TMPDIR"},
 	} {
@@ -313,6 +323,10 @@ func TestRunCleanup(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			t.Setenv("HTP_PROXY_MODE", tc.name)
+			plan := testPlan
+			if tc.name == "plan rejected" {
+				plan = probe.Plan{Args: []string{"https://example.test/", "-H", "X-Test: test-secret", "--json"}}
+			}
 			if tc.name == "long socket path" {
 				dir := filepath.Join(t.TempDir(), strings.Repeat("x", 104))
 				if err := os.Mkdir(dir, 0700); err != nil {
@@ -325,12 +339,20 @@ func TestRunCleanup(t *testing.T) {
 				case machines:
 					var create struct {
 						Name   string
-						Config struct{ Metadata map[string]string }
+						Config struct{ Metadata, Env map[string]string }
 					}
-					if r.Method != "POST" || json.NewDecoder(r.Body).Decode(&create) != nil {
+					body, err := io.ReadAll(r.Body)
+					if err != nil || r.Method != "POST" || json.Unmarshal(body, &create) != nil {
 						t.Error("expected a create request")
 						w.WriteHeader(400)
 						return
+					}
+					if tc.name == "plan rejected" {
+						env := create.Config.Env
+						if env["HTP_PRIVATE_PLAN"] != "1" || len(env) != 3 || env["HTP_REGION"] != "yyz" ||
+							len(env["HTP_TOKEN_SHA256"]) != 64 || strings.Contains(string(body), "example.test") || strings.Contains(string(body), "test-secret") {
+							t.Error("exposed a command in the Machine request or omitted private configuration")
+						}
 					}
 					fmt.Fprintf(w, `{"name":%q,"config":{"metadata":{"htp_probe":%q}},`, create.Name, create.Config.Metadata["htp_probe"])
 					if tc.name == "non-string placement" {
@@ -382,7 +404,7 @@ func TestRunCleanup(t *testing.T) {
 					t.Error("unexpected request")
 				}
 			})
-			batch, err := client.Run(ctx, "yyz", testPlan)
+			batch, err := client.Run(ctx, "yyz", plan)
 			switch tc.name {
 			case "failed ACK", "cancel after ACK", "conflicting destruction", "malformed redirect after ACK":
 				if len(batch.Samples) != 2 || batch.Samples[1].Status != 503 {

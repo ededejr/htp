@@ -143,7 +143,12 @@ that header.
 | 0 | Success |
 | 1 | Configuration or execution error |
 | 2 | Failed attempts or no successes. You can still read the results on stdout. |
+| 3 | Output exceeded `HTP_MAX_OUTPUT_BYTES`. Discard both streams. |
 | 130 | Interrupted |
+
+Set `HTP_MAX_OUTPUT_BYTES` to a positive byte count to cap the combined
+stdout and stderr of a measurement. By default there’s no cap. A request
+may already have reached the server when the limit stops the command.
 
 Inspect output before sharing. URLs can include queries. Traces use standard
 status phrases and omit `CF-Ray` and `CF-Cache-Status` on transport or output

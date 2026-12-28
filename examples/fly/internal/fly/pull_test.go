@@ -2,15 +2,20 @@ package fly
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/ededejr/htp/examples/fly/internal/probe"
 )
 
 func testTunnel(t *testing.T, h http.HandlerFunc) *tunnel {
@@ -55,6 +60,44 @@ func TestInterruptedReadRetriesBeforeAck(t *testing.T) {
 	b, err := tun.collect(ctx, "key", "iad", testPlan)
 	if err != nil || len(b.Samples) != 2 || reads.Load() != 2 || acks.Load() != 1 {
 		t.Fatalf("read %d times, ACK %d, samples %d, err %v", reads.Load(), acks.Load(), len(b.Samples), err)
+	}
+}
+
+func TestPrivatePlanLostReply(t *testing.T) {
+	plan := probe.Plan{Args: []string{"http://example.test/", "--json"}}
+	var uploads, reads, acks atomic.Int32
+	tun := testTunnel(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer key" {
+			t.Error("missing authorization")
+		}
+		switch r.Method + " " + r.URL.Path {
+		case "PUT /plan":
+			var got probe.Plan
+			if json.NewDecoder(r.Body).Decode(&got) != nil || !slices.Equal(got.Args, plan.Args) {
+				t.Error("missing command arguments")
+			}
+			if uploads.Add(1) == 1 {
+				panic(http.ErrAbortHandler) // Disconnect after accepting the plan.
+			}
+			w.WriteHeader(204)
+		case "GET /results":
+			if reads.Add(1) == 1 {
+				w.WriteHeader(202)
+				return
+			}
+			fmt.Fprint(w, `{"exitCode":0,"stdout":"e30K","stderr":""}`)
+		case "POST /ack":
+			acks.Add(1)
+			w.WriteHeader(204)
+		default:
+			t.Error("unexpected request")
+		}
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	b, err := tun.collect(ctx, "key", "iad", plan)
+	if err != nil || b.Command == nil || string(b.Command.Stdout) != "{}\n" || uploads.Load() != 2 || reads.Load() != 2 || acks.Load() != 1 {
+		t.Fatalf("got %d uploads, %d reads and %d ACKs: %v", uploads.Load(), reads.Load(), acks.Load(), err)
 	}
 }
 
@@ -138,4 +181,28 @@ func TestInterruptedReadExhausted(t *testing.T) {
 	if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "interrupted") {
 		t.Fatalf("lost interrupted download or cancellation: %v", err)
 	}
+}
+
+type interruptedResults struct{ publishedAt time.Time }
+
+func (r interruptedResults) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.Path == "/plan" {
+		return &http.Response{StatusCode: 204, Body: http.NoBody}, nil
+	}
+	if time.Now().Before(r.publishedAt) {
+		return &http.Response{StatusCode: 202, Body: http.NoBody}, nil
+	}
+	return &http.Response{StatusCode: 200, ContentLength: 1, Body: http.NoBody}, nil
+}
+
+func TestInterruptedReadStopsAtResultExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		published := time.Now().Add(time.Minute)
+		tun := tunnel{client: &http.Client{Transport: interruptedResults{published}}}
+		plan := probe.Plan{Args: []string{"http://example.test/", "--json"}}
+		_, err := tun.collect(t.Context(), "key", "iad", plan)
+		if !errors.Is(err, context.DeadlineExceeded) || time.Since(published) != 45*time.Second {
+			t.Fatalf("stopped retrying %s after publication: %v", time.Since(published), err)
+		}
+	})
 }

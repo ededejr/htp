@@ -19,8 +19,9 @@ Read the [principles](../references/principles.md) and
   entrypoint and help by default. The `scratch` image contains the static
   binary and the builder's CA bundle. Test HTTPS without assuming a shell.
 - **Regional worker.** Build [its Dockerfile](../../../examples/fly/Dockerfile)
-  with the repository root as context. Keep `/htp-worker` and the CA bundle
-  in a separate non-root scratch image. See the [Fly runbook](../../../examples/fly/README.md)
+  with the repository root as context. Build both binaries from the same checkout.
+  Keep `/htp-worker`, `/usr/local/bin/htp` on `PATH` and the CA bundle in a
+  non-root scratch image. See the [Fly runbook](../../../examples/fly/README.md)
   for the private network, image tag and controller prerequisites.
 - **Archives.** [.goreleaser.yaml](../../../.goreleaser.yaml) defines target
   systems, archive names and checksum output. Its pre-build hooks run

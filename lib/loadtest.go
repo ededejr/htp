@@ -344,6 +344,14 @@ func (plan LoadPlan) runPhase(ctx context.Context, client *Client, pacer *reques
 	return snapshot, elapsed
 }
 
+// Validate checks a workload without dialing the target or consulting the local proxy.
+func (plan LoadPlan) Validate() error {
+	if err := validateLoadPlan(plan); err != nil {
+		return err
+	}
+	return plan.Options.ValidateTarget(plan.Target)
+}
+
 func validateLoadPlan(plan LoadPlan) error {
 	switch {
 	case plan.Connections < 0 || plan.Connections > 4096:

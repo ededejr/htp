@@ -5,6 +5,6 @@ import (
 	"github.com/spf13/cobra"
 )
 
-func newLoadCommand() *cobra.Command {
-	return newBenchmark("loadtest", "Measure full-body latency for 1,000 requests by default", lib.MeasureBody)
+func newLoadCommand(preview *Measurement) *cobra.Command {
+	return newBenchmark("loadtest", "Measure full-body latency for 1,000 requests by default", lib.MeasureBody, preview)
 }

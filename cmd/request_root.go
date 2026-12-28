@@ -116,9 +116,6 @@ func validateRequestTarget(target string) error {
 }
 
 func runRequestConfig(ctx context.Context, out io.Writer, cfg requestConfig) error {
-	if cfg.Timeout <= 0 {
-		return fmt.Errorf("timeout must be positive")
-	}
 	repeat := cfg.Count > 0 || cfg.Duration > 0
 	var body io.Writer
 	if !repeat && !cfg.JSON && !cfg.Trace {
@@ -174,7 +171,7 @@ func runRequestConfig(ctx context.Context, out io.Writer, cfg requestConfig) err
 		failed = failed || !sample.OK()
 		switch {
 		case cfg.JSON:
-			err = enc.Encode(sample)
+			err = encodeSample(out, enc, sample)
 		case cfg.Trace || repeat || sample.Error != "":
 			_, err = fmt.Fprintln(out, formatSample(n, sample, cfg.Trace))
 		}
@@ -243,4 +240,13 @@ func printHeaders(out io.Writer, h http.Header) error {
 		}
 	}
 	return nil
+}
+
+func encodeSample(out io.Writer, enc *json.Encoder, sample lib.Sample) error {
+	if bounded, ok := out.(limitedWriter); ok {
+		if err := bounded.checkSample(sample); err != nil {
+			return err
+		}
+	}
+	return enc.Encode(sample)
 }
