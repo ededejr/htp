@@ -21,6 +21,22 @@ go install github.com/ededejr/htp@main
 Make sure Go’s bin directory is on your `PATH`. It defaults to `$HOME/go/bin`
 on macOS and Linux.
 
+### use htp with an agent
+
+Install the [htp skill](skills/htp/SKILL.md) in the project you want to test.
+
+```sh
+npx skills add ededejr/htp --skill htp
+```
+
+With both versions running locally, try this prompt.
+
+> Compare `GET /search` on localhost ports 8080 and 8081. The change is on
+> 8081. Use at most 100 attempts total. Did it get faster? Did more requests fail?
+
+The skill can also read a trace or JSON report you paste in. To run a live
+test, your agent needs the [htp executable](#install) on its `PATH`.
+
 ### time a request
 
 ```sh

@@ -4,10 +4,15 @@ Read this file first. Check for a nearer `AGENTS.md` along the path to each
 file you change. More specific repository instructions govern their subtree.
 Follow the user's task and higher-priority instructions throughout.
 
-Open the [htp router](skills/htp/SKILL.md) by path. Pick one workflow and
-read the [shared principles](skills/htp/references/principles.md) once. Run
-commands from the repository root. For historical decisions, search recent
-files in [log/](log/) and confirm the behavior against the current code.
+For work on this repository, open the [contributor guide](skills/htp-dev/SKILL.md)
+by path. Pick one workflow and read the
+[shared principles](skills/htp-dev/references/principles.md) once. Run commands
+from the repository root. For historical decisions, search recent files in
+[log/](log/) and confirm the behavior against the current code.
+
+The installer copies the entire [public skill](skills/htp/) directory.
+Keep it self-contained. Put contributor workflows under `skills/htp-dev/`
+and mark them internal.
 
 ## Where changes belong
 
@@ -31,7 +36,7 @@ the core measurement loop.
   semantics at their source. Keep refactors separate from intentional changes
   to units, flags, output or exit behavior.
 - Use local HTTP and TLS fixtures for regressions. Run the focused workflow
-  checks, then the [before-push checklist](skills/htp/SKILL.md#required-before-push).
+  checks, then the [before-push checklist](skills/htp-dev/SKILL.md#required-before-push).
   Document CLI behavior in [readme.md](readme.md) and Fly operations in the
   example. Describe any validation gap precisely.
 - Keep agent guidance useful as the code moves. Make small, related fixes
