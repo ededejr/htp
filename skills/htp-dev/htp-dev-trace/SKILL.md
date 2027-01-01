@@ -1,6 +1,8 @@
 ---
-name: trace-http
+name: htp-dev-trace
 description: Investigate or change a single htp request, redirect, connection reuse, TLS negotiation, response streaming, timeout or trace sample.
+metadata:
+  internal: "true"
 ---
 
 # Trace HTTP
@@ -30,6 +32,6 @@ go test -race -count=1 ./lib -run '^TestClient'
 go test -count=1 ./cmd -run '^TestRequestAndRepeatedTrace$'
 ```
 
-Follow [Benchmark HTTP](../benchmark-http/SKILL.md) if a sample changes
-classification. Check [Measure regions](../measure-regions/SKILL.md) when
+Follow [Benchmark HTTP](../htp-dev-benchmark/SKILL.md) if a sample changes
+classification. Check [Measure regions](../htp-dev-regions/SKILL.md) when
 changing serialized fields or timing units.

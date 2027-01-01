@@ -1,6 +1,8 @@
 ---
-name: change-htp
+name: htp-dev-change
 description: Take an underspecified htp change from a reproducible symptom through implementation and verification. Use for new CLI flags, output, help, docs and changes spanning commands.
+metadata:
+  internal: "true"
 ---
 
 # Change htp
@@ -33,7 +35,7 @@ go run . bench --help
 go test -count=1 ./cmd
 ```
 
-Use [Trace HTTP](../trace-http/SKILL.md) for a change to one observation,
-[Benchmark HTTP](../benchmark-http/SKILL.md) for load behavior, and
-[Measure regions](../measure-regions/SKILL.md) if shared request options
+Use [Trace HTTP](../htp-dev-trace/SKILL.md) for a change to one observation,
+[Benchmark HTTP](../htp-dev-benchmark/SKILL.md) for load behavior, and
+[Measure regions](../htp-dev-regions/SKILL.md) if shared request options
 or the JSON Lines sample schema change.

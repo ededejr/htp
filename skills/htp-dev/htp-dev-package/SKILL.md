@@ -1,6 +1,8 @@
 ---
-name: package-htp
+name: htp-dev-package
 description: Build or troubleshoot the htp executable, Go toolchain, Docker image or GoReleaser archives. Use for cross-compilation and container startup failures.
+metadata:
+  internal: "true"
 ---
 
 # Package htp
@@ -49,5 +51,5 @@ docker run --rm htp:local bench --help
 ```
 
 For publishing a probe image or diagnosing placement, continue with
-[Measure regions](../measure-regions/SKILL.md). A cross-build alone leaves
+[Measure regions](../htp-dev-regions/SKILL.md). A cross-build alone leaves
 the image and its runtime dependencies untested.

@@ -1,6 +1,8 @@
 ---
-name: benchmark-http
+name: htp-dev-benchmark
 description: Change or diagnose htp bench, loadtest or compare scheduling, warm-ups, rate limits, histograms, throughput and comparison deltas.
+metadata:
+  internal: "true"
 ---
 
 # Benchmark HTTP
@@ -36,5 +38,5 @@ go test -count=1 ./cmd -run '^Test(CommandsApply|Compare|RejectInvalidLoad)'
 go test ./lib -run '^$' -bench '^BenchmarkSingleWorkerRecorder$' -benchmem
 ```
 
-For bad input samples, follow [Trace HTTP](../trace-http/SKILL.md).
-Changes to `SummarizeSamples` also affect [regional reports](../measure-regions/SKILL.md).
+For bad input samples, follow [Trace HTTP](../htp-dev-trace/SKILL.md).
+Changes to `SummarizeSamples` also affect [regional reports](../htp-dev-regions/SKILL.md).

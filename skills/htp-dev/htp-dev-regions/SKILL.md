@@ -1,6 +1,8 @@
 ---
-name: measure-regions
+name: htp-dev-regions
 description: Plan or interpret multi-region htp runs and change the standalone Fly controller, including Machine placement, partial reports, cancellation and cleanup.
+metadata:
+  internal: "true"
 ---
 
 # Measure regions
@@ -65,5 +67,5 @@ go run ./examples/fly https://example.invalid/ --regions all --dry-run
 [Integration tests](../../../examples/fly/main_test.go) run the compiled CLI
 against a local server. Use the [API tests](../../../examples/fly/internal/fly/client_test.go)
 for lifecycle failures and [probe tests](../../../examples/fly/internal/probe/probe_test.go)
-for malformed output. Follow [Package htp](../package-htp/SKILL.md) for image
-startup or [Trace HTTP](../trace-http/SKILL.md) for per-request data.
+for malformed output. Follow [Package htp](../htp-dev-package/SKILL.md) for image
+startup or [Trace HTTP](../htp-dev-trace/SKILL.md) for per-request data.
